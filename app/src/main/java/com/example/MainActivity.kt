@@ -63,13 +63,26 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.auth.AuthScreen
+import com.example.auth.AuthenticatedUser
+import com.example.auth.authStateFlow
+import com.example.auth.signOutWithCleanup
+import com.example.auth.toAuthenticatedUser
+import com.example.data.cloud.CloudSyncUiState
+import com.example.data.cloud.FirestoreSyncRepository
 import com.example.data.db.ChatMessage
 import com.example.data.db.TranscriptionSession
 import com.example.ui.WorkspaceViewModel
 import com.example.ui.theme.MyApplicationTheme
+import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
+import com.google.firebase.auth.auth
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 
 // Unified clipboard copy helper ensuring both Compose and Android system clipboard compatibility
@@ -101,10 +114,77 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            val viewModel: WorkspaceViewModel = viewModel()
-            val isDark by viewModel.isDarkMode.collectAsStateWithLifecycle()
+            val context = LocalContext.current
+            val firebaseReady = remember(context) { FirebaseApp.getApps(context).isNotEmpty() }
+            val authFlow: Flow<AuthenticatedUser?> = remember(firebaseReady) {
+                if (firebaseReady) {
+                    Firebase.auth.authStateFlow()
+                } else {
+                    flowOf(null)
+                }
+            }
+            val initialUser = remember(firebaseReady) {
+                if (firebaseReady) Firebase.auth.currentUser?.toAuthenticatedUser() else null
+            }
+            AppContent(
+                authUserFlow = authFlow,
+                initialAuthUser = initialUser
+            )
+        }
+    }
+}
+
+@Composable
+fun AppContent(
+    authUserFlow: Flow<AuthenticatedUser?>,
+    initialAuthUser: AuthenticatedUser? = null,
+    attemptSilentSignInOnLaunch: Boolean = true,
+    onCustomSignInClick: (() -> Unit)? = null,
+    injectedViewModel: WorkspaceViewModel? = null,
+    onCustomSignOut: ((WorkspaceViewModel) -> Unit)? = null
+) {
+    val authUser by authUserFlow.collectAsStateWithLifecycle(initialValue = initialAuthUser)
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val credentialManager = remember(context) { CredentialManager.create(context) }
+
+    if (authUser == null) {
+        MyApplicationTheme(darkTheme = false) {
+            AuthScreen(
+                attemptSilentSignInOnLaunch = attemptSilentSignInOnLaunch,
+                onCustomSignInClick = onCustomSignInClick
+            )
+        }
+    } else {
+        val currentUser = authUser!!
+        key(currentUser.uid) {
+            val vm: WorkspaceViewModel = injectedViewModel ?: viewModel(key = currentUser.uid)
+            val isDark by vm.isDarkMode.collectAsStateWithLifecycle()
+
+            LaunchedEffect(currentUser.uid) {
+                if (FirebaseApp.getApps(context).isNotEmpty()) {
+                    vm.bindAuthenticatedSession(
+                        user = currentUser,
+                        syncRepo = FirestoreSyncRepository(context.applicationContext)
+                    )
+                }
+            }
+
             MyApplicationTheme(darkTheme = isDark) {
-                MainAppScreen(viewModel)
+                MainAppScreen(
+                    viewModel = vm,
+                    onSignOut = {
+                        if (onCustomSignOut != null) {
+                            onCustomSignOut(vm)
+                        } else {
+                            signOutWithCleanup(
+                                credentialManager = credentialManager,
+                                scope = scope,
+                                beforeFirebaseSignOut = { vm.unbindAuthenticatedSession() }
+                            )
+                        }
+                    }
+                )
             }
         }
     }
@@ -117,7 +197,10 @@ enum class ActiveWorkspace {
 @OptIn(ExperimentalLayoutApi::class)
 @SuppressLint("UnusedMaterial3ScaffoldPaddingParameter")
 @Composable
-fun MainAppScreen(viewModel: WorkspaceViewModel) {
+fun MainAppScreen(
+    viewModel: WorkspaceViewModel,
+    onSignOut: (() -> Unit)? = null
+) {
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
     val coroutineScope = rememberCoroutineScope()
@@ -373,6 +456,8 @@ fun MainAppScreen(viewModel: WorkspaceViewModel) {
 
                     Spacer(modifier = Modifier.width(14.dp))
 
+                    val authenticatedUser by viewModel.authenticatedUser.collectAsStateWithLifecycle()
+                    val cloudSyncState by viewModel.cloudSyncState.collectAsStateWithLifecycle()
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = "አቢሲኒያ Study",
@@ -381,10 +466,20 @@ fun MainAppScreen(viewModel: WorkspaceViewModel) {
                             fontWeight = FontWeight.Bold
                         )
                         Text(
-                            text = "Transcription & AI Toolset",
+                            text = authenticatedUser?.let { user ->
+                                val syncLabel = when (cloudSyncState) {
+                                    is CloudSyncUiState.Syncing -> "Syncing..."
+                                    is CloudSyncUiState.Synced -> "Synced"
+                                    is CloudSyncUiState.Error -> "Sync Issue"
+                                    CloudSyncUiState.LocalOnly -> "Local"
+                                }
+                                "${user.email.ifBlank { user.displayName }} • $syncLabel"
+                            } ?: "Transcription & AI Toolset",
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
 
@@ -471,7 +566,10 @@ fun MainAppScreen(viewModel: WorkspaceViewModel) {
                         com.example.ui.ReviewWorkspaceScreen(viewModel = viewModel)
                     }
                     ActiveWorkspace.SETTINGS -> {
-                        com.example.ui.SettingsWorkspaceScreen(viewModel = viewModel)
+                        com.example.ui.SettingsWorkspaceScreen(
+                            viewModel = viewModel,
+                            onSignOut = onSignOut
+                        )
                     }
                 }
             }

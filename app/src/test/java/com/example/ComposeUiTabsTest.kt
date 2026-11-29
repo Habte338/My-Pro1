@@ -702,4 +702,97 @@ class ComposeUiTabsTest {
         assertFalse("Deleted voice file must be removed from disk", java.io.File(voice.filePath).exists())
         composeTestRule.onNodeWithTag("voice_card_${voice.id}").assertDoesNotExist()
     }
+
+    // 7. Auth Screen & AppContent Auth Gate + Settings Cloud Sync / Sign Out UI Interaction Tests
+    @Test
+    fun testAppContentAuthGateShowsAuthScreenThenWorkspaceOnSignInAndSignOut() {
+        val authFlow = kotlinx.coroutines.flow.MutableStateFlow<com.example.auth.AuthenticatedUser?>(null)
+        var signInClicks = 0
+        var signOutCalled = false
+
+        composeTestRule.setContent {
+            AppContent(
+                authUserFlow = authFlow,
+                initialAuthUser = null,
+                attemptSilentSignInOnLaunch = false,
+                onCustomSignInClick = {
+                    signInClicks++
+                    authFlow.value = com.example.auth.AuthenticatedUser(
+                        uid = "uid_test_alice",
+                        email = "alice@example.com",
+                        displayName = "Alice"
+                    )
+                },
+                injectedViewModel = viewModel,
+                onCustomSignOut = {
+                    signOutCalled = true
+                    authFlow.value = null
+                }
+            )
+        }
+
+        // Unauthenticated gate renders AuthScreen with Sign in with Google button
+        composeTestRule.onNodeWithTag("google_sign_in_button").performScrollTo().assertExists().performClick()
+        composeTestRule.waitForIdle()
+        assertEquals("Clicking Sign in with Google must invoke sign-in callback", 1, signInClicks)
+
+        // Signed-in state transitions to MainAppScreen
+        composeTestRule.onNodeWithTag("nav_tab_settings").assertExists().performClick()
+        composeTestRule.waitForIdle()
+
+        // Account Sync & Wireless Updates card exists and Sync Now + Sign Out buttons work
+        composeTestRule.onNodeWithTag("account_sync_card").performScrollTo().assertExists()
+        composeTestRule.onNodeWithTag("settings_sync_now_button").performScrollTo().assertExists().performClick()
+        composeTestRule.waitForIdle()
+        val toastText = org.robolectric.shadows.ShadowToast.getTextOfLatestToast() ?: ""
+        assertTrue(
+            "Clicking Sync Now must emit informative toast or status message (toast='$toastText', status='${viewModel.statusMessage.value}')",
+            toastText.contains("Sign in with Google", ignoreCase = true) ||
+                toastText.contains("Syncing", ignoreCase = true) ||
+                viewModel.statusMessage.value?.contains("Sign in with Google", ignoreCase = true) == true
+        )
+
+        composeTestRule.onNodeWithTag("settings_sign_out_button").performScrollTo().assertExists().performClick()
+        composeTestRule.waitForIdle()
+        assertTrue("Sign Out button must trigger sign-out callback", signOutCalled)
+        composeTestRule.onNodeWithTag("google_sign_in_button").assertExists()
+    }
+
+    // 8. DATA MIGRATION: Room v3 -> v4 MigrationTestHelper schema & row-preservation test
+    @Test
+    fun testRoomMigration3To4WithMigrationTestHelper() {
+        val dbName = "migration_v3_v4_test.db"
+        val helper = androidx.room.testing.MigrationTestHelper(
+            androidx.test.platform.app.InstrumentationRegistry.getInstrumentation(),
+            AppDatabase::class.java
+        )
+        helper.createDatabase(dbName, 3).apply {
+            execSQL("INSERT INTO `transcriptions` (`id`, `title`, `amharicText`, `englishTranslation`, `durationSeconds`, `filePath`, `timestamp`) VALUES (1, 'Legacy Note', 'ሰላም', 'Peace', 7, NULL, 1700000123)")
+            execSQL("INSERT INTO `chat_messages` (`id`, `role`, `text`, `timestamp`) VALUES (1, 'user', 'How do I say thank you?', 1700000200)")
+            execSQL("INSERT INTO `flashcard_mastery` (`cardId`, `isMastered`, `lastUpdated`) VALUES (3, 1, 1700000300)")
+            execSQL("INSERT INTO `quiz_scores` (`id`, `score`, `totalQuestions`, `percentage`, `timestamp`) VALUES (1, 4, 5, 80, 1700000400)")
+            execSQL("INSERT INTO `voice_recordings` (`id`, `name`, `filePath`, `durationSeconds`, `sizeBytes`, `createdAt`) VALUES (1, 'Practice 1', '/tmp/p1.mp4', 12, 4096, 1700000500)")
+            close()
+        }
+
+        val migratedDb = helper.runMigrationsAndValidate(dbName, 4, true, AppDatabase.MIGRATION_3_4)
+
+        migratedDb.query("SELECT title, amharicText, updatedAt, isDeleted, cloudId, ownerUid FROM transcriptions WHERE id = 1").use { c ->
+            assertTrue("Legacy transcription row must survive MIGRATION_3_4", c.moveToFirst())
+            assertEquals("Legacy Note", c.getString(0))
+            assertEquals("ሰላም", c.getString(1))
+            assertEquals(1700000123L, c.getLong(2))
+            assertEquals(0, c.getInt(3))
+            assertEquals("", c.getString(4))
+            assertEquals("", c.getString(5))
+        }
+
+        migratedDb.query("SELECT name, updatedAt, isDeleted FROM voice_recordings WHERE id = 1").use { c ->
+            assertTrue("Voice recording row must survive MIGRATION_3_4", c.moveToFirst())
+            assertEquals("Practice 1", c.getString(0))
+            assertEquals(1700000500L, c.getLong(1))
+            assertEquals(0, c.getInt(2))
+        }
+        migratedDb.close()
+    }
 }

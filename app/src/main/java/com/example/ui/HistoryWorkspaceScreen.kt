@@ -96,9 +96,10 @@ fun HistoryWorkspace(
     val filteredVoices = remember(voiceRecordings, voiceSearchQuery) {
         val q = voiceSearchQuery.trim().lowercase()
         voiceRecordings.filter { voice ->
-            val exists = File(voice.filePath).exists()
+            val isCloudMetadata = voice.filePath.startsWith("cloud://")
+            val existsLocally = !isCloudMetadata && File(voice.filePath).exists()
             val matchesQuery = q.isEmpty() || voice.name.lowercase().contains(q)
-            exists && matchesQuery
+            (existsLocally || isCloudMetadata) && matchesQuery
         }
     }
 
@@ -380,50 +381,66 @@ fun HistoryWorkspace(
                                 }
                             }
 
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                FilledTonalButton(
-                                    onClick = { viewModel.toggleAudioPlayback(voice.filePath) },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(36.dp)
-                                        .testTag("play_library_voice_${voice.id}"),
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                    shape = RoundedCornerShape(16.dp)
+                            val isCloudOnly = voice.filePath.startsWith("cloud://")
+                            if (isCloudOnly) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    Text(if (isPlayingVoice) "⏹️ Stop" else "▶️ Play", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                                    Text(
+                                        text = "☁️ Synced metadata from your Google account (raw .mp4 audio stays on original device)",
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                    )
                                 }
-
-                                OutlinedButton(
-                                    onClick = {
-                                        pendingDownloadPath = voice.filePath
-                                        downloadAudioLauncher.launch(File(voice.filePath).name)
-                                    },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(36.dp)
-                                        .testTag("download_library_voice_${voice.id}"),
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                    shape = RoundedCornerShape(16.dp)
+                            } else {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Text("⬇️ Save", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-                                }
+                                    FilledTonalButton(
+                                        onClick = { viewModel.toggleAudioPlayback(voice.filePath) },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(36.dp)
+                                            .testTag("play_library_voice_${voice.id}"),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                        shape = RoundedCornerShape(16.dp)
+                                    ) {
+                                        Text(if (isPlayingVoice) "⏹️ Stop" else "▶️ Play", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                                    }
 
-                                Button(
-                                    onClick = {
-                                        viewModel.loadVoiceRecordingForTranscription(voice, autoTranscribe = true)
-                                        onSelectTab(ActiveWorkspace.TRANSCRIBE)
-                                    },
-                                    modifier = Modifier
-                                        .weight(1.25f)
-                                        .height(36.dp)
-                                        .testTag("transcribe_library_voice_${voice.id}"),
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                    shape = RoundedCornerShape(16.dp)
-                                ) {
-                                    Text("✨ Transcribe", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                                    OutlinedButton(
+                                        onClick = {
+                                            pendingDownloadPath = voice.filePath
+                                            downloadAudioLauncher.launch(File(voice.filePath).name)
+                                        },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(36.dp)
+                                            .testTag("download_library_voice_${voice.id}"),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                        shape = RoundedCornerShape(16.dp)
+                                    ) {
+                                        Text("⬇️ Save", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                                    }
+
+                                    Button(
+                                        onClick = {
+                                            viewModel.loadVoiceRecordingForTranscription(voice, autoTranscribe = true)
+                                            onSelectTab(ActiveWorkspace.TRANSCRIBE)
+                                        },
+                                        modifier = Modifier
+                                            .weight(1.25f)
+                                            .height(36.dp)
+                                            .testTag("transcribe_library_voice_${voice.id}"),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                        shape = RoundedCornerShape(16.dp)
+                                    ) {
+                                        Text("✨ Transcribe", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                                    }
                                 }
                             }
                         }

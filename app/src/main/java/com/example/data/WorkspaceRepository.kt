@@ -110,6 +110,37 @@ class WorkspaceRepository(
         return dao.getVoiceRecordingByPath(filePath)
     }
 
+    // Sync-aware Room helpers
+    suspend fun getAllTranscriptionsOnce(): List<TranscriptionSession> = dao.getAllTranscriptionsOnce()
+    suspend fun getTranscriptionById(id: Int): TranscriptionSession? = dao.getTranscriptionById(id)
+    suspend fun getTranscriptionByCloudId(cloudId: String): TranscriptionSession? = dao.getTranscriptionByCloudId(cloudId)
+    suspend fun softDeleteTranscription(id: Int, updatedAt: Long) = dao.softDeleteTranscriptionById(id, updatedAt)
+
+    suspend fun getAllChatMessagesOnce(): List<ChatMessage> = dao.getAllChatMessagesOnce()
+    suspend fun getChatMessageByCloudId(cloudId: String): ChatMessage? = dao.getChatMessageByCloudId(cloudId)
+    suspend fun insertRawChatMessage(message: ChatMessage) = dao.insertChatMessage(message)
+    suspend fun softDeleteAllChatMessages() = dao.softDeleteAllChatMessages()
+
+    suspend fun getAllFlashcardMasteryOnce(): List<FlashcardMasteryEntity> = dao.getAllFlashcardMasteryOnce()
+    suspend fun setFlashcardMasteryEntity(entity: FlashcardMasteryEntity) = dao.setFlashcardMastery(entity)
+
+    suspend fun getAllQuizScoresOnce(): List<QuizScoreEntity> = dao.getAllQuizScoresOnce()
+    suspend fun getQuizScoreByCloudId(cloudId: String): QuizScoreEntity? = dao.getQuizScoreByCloudId(cloudId)
+    suspend fun insertRawQuizScore(score: QuizScoreEntity): Long = dao.insertQuizScore(score)
+
+    suspend fun getAllVoiceRecordingsOnce(): List<VoiceRecordingEntity> = dao.getAllVoiceRecordingsOnce()
+    suspend fun getVoiceRecordingByCloudId(cloudId: String): VoiceRecordingEntity? = dao.getVoiceRecordingByCloudId(cloudId)
+    suspend fun softDeleteVoiceRecording(id: Int, updatedAt: Long) = dao.softDeleteVoiceRecordingById(id, updatedAt)
+    suspend fun softDeleteVoiceRecordingByPath(filePath: String, updatedAt: Long) = dao.softDeleteVoiceRecordingByPath(filePath, updatedAt)
+
+    suspend fun clearForeignAccountCache(activeUid: String) {
+        dao.deleteForeignTranscriptions(activeUid)
+        dao.deleteForeignChatMessages(activeUid)
+        dao.deleteForeignFlashcards(activeUid)
+        dao.deleteForeignQuizScores(activeUid)
+        dao.deleteForeignVoiceRecordings(activeUid)
+    }
+
     // BYOK Validation
     suspend fun validateByokKey(provider: ByokProvider, apiKey: String, modelId: String): KeyValidationResult {
         return providerAdapter.validateKey(provider, apiKey, modelId)

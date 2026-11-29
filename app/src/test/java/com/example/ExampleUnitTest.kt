@@ -26,45 +26,92 @@ class MockDao : WorkspaceDao {
     private val voiceRecordings = mutableListOf<VoiceRecordingEntity>()
 
     override fun getAllTranscriptions(): Flow<List<TranscriptionSession>> = flow {
-        emit(transcriptions.toList())
+        emit(transcriptions.filter { !it.isDeleted }.toList())
     }
 
+    override suspend fun getAllTranscriptionsOnce(): List<TranscriptionSession> = transcriptions.toList()
+
+    override suspend fun getTranscriptionById(id: Int): TranscriptionSession? =
+        transcriptions.firstOrNull { it.id == id }
+
+    override suspend fun getTranscriptionByCloudId(cloudId: String): TranscriptionSession? =
+        transcriptions.firstOrNull { it.cloudId == cloudId }
+
     override suspend fun insertTranscription(session: TranscriptionSession): Long {
-        transcriptions.add(session)
-        return session.id.toLong()
+        val nextId = if (session.id == 0) (transcriptions.maxOfOrNull { it.id } ?: 0) + 1 else session.id
+        val saved = session.copy(id = nextId)
+        transcriptions.removeAll { it.id == saved.id }
+        transcriptions.add(saved)
+        return saved.id.toLong()
     }
 
     override suspend fun deleteTranscriptionById(id: Int) {
         transcriptions.removeAll { it.id == id }
     }
 
-    override fun getAllChatMessages(): Flow<List<ChatMessage>> = flow {
-        emit(chatMessages.toList())
+    override suspend fun softDeleteTranscriptionById(id: Int, updatedAt: Long) {
+        val idx = transcriptions.indexOfFirst { it.id == id }
+        if (idx >= 0) {
+            transcriptions[idx] = transcriptions[idx].copy(isDeleted = true, updatedAt = updatedAt)
+        }
     }
 
+    override fun getAllChatMessages(): Flow<List<ChatMessage>> = flow {
+        emit(chatMessages.filter { !it.isDeleted }.toList())
+    }
+
+    override suspend fun getAllChatMessagesOnce(): List<ChatMessage> = chatMessages.toList()
+
+    override suspend fun getChatMessageByCloudId(cloudId: String): ChatMessage? =
+        chatMessages.firstOrNull { it.cloudId == cloudId }
+
     override suspend fun insertChatMessage(message: ChatMessage) {
-        chatMessages.add(message)
+        val nextId = if (message.id == 0) (chatMessages.maxOfOrNull { it.id } ?: 0) + 1 else message.id
+        val saved = message.copy(id = nextId)
+        chatMessages.removeAll { it.id == saved.id }
+        chatMessages.add(saved)
     }
 
     override suspend fun clearChatHistory() {
         chatMessages.clear()
     }
 
+    override suspend fun softDeleteAllChatMessages() {
+        for (i in chatMessages.indices) {
+            chatMessages[i] = chatMessages[i].copy(isDeleted = true)
+        }
+    }
+
     override fun getAllFlashcardMastery(): Flow<List<FlashcardMasteryEntity>> = flow {
         emit(flashcardMastery.values.toList())
     }
 
+    override suspend fun getAllFlashcardMasteryOnce(): List<FlashcardMasteryEntity> =
+        flashcardMastery.values.toList()
+
     override suspend fun setFlashcardMastery(mastery: FlashcardMasteryEntity) {
         flashcardMastery[mastery.cardId] = mastery
+    }
+
+    override suspend fun deleteForeignFlashcards(uid: String) {
+        flashcardMastery.entries.removeAll { it.value.ownerUid.isNotEmpty() && it.value.ownerUid != uid }
     }
 
     override fun getAllQuizScores(): Flow<List<QuizScoreEntity>> = flow {
         emit(quizScores.toList())
     }
 
+    override suspend fun getAllQuizScoresOnce(): List<QuizScoreEntity> = quizScores.toList()
+
+    override suspend fun getQuizScoreByCloudId(cloudId: String): QuizScoreEntity? =
+        quizScores.firstOrNull { it.cloudId == cloudId }
+
     override suspend fun insertQuizScore(score: QuizScoreEntity): Long {
-        quizScores.add(score)
-        return quizScores.size.toLong()
+        val nextId = if (score.id == 0) (quizScores.maxOfOrNull { it.id } ?: 0) + 1 else score.id
+        val saved = score.copy(id = nextId)
+        quizScores.removeAll { it.id == saved.id }
+        quizScores.add(saved)
+        return saved.id.toLong()
     }
 
     override fun getLatestQuizScore(): Flow<QuizScoreEntity?> = flow {
@@ -76,8 +123,13 @@ class MockDao : WorkspaceDao {
     }
 
     override fun getAllVoiceRecordings(): Flow<List<VoiceRecordingEntity>> = flow {
-        emit(voiceRecordings.toList())
+        emit(voiceRecordings.filter { !it.isDeleted }.toList())
     }
+
+    override suspend fun getAllVoiceRecordingsOnce(): List<VoiceRecordingEntity> = voiceRecordings.toList()
+
+    override suspend fun getVoiceRecordingByCloudId(cloudId: String): VoiceRecordingEntity? =
+        voiceRecordings.firstOrNull { it.cloudId == cloudId }
 
     override suspend fun insertVoiceRecording(recording: VoiceRecordingEntity): Long {
         val nextId = if (recording.id == 0) (voiceRecordings.maxOfOrNull { it.id } ?: 0) + 1 else recording.id
@@ -87,10 +139,10 @@ class MockDao : WorkspaceDao {
         return saved.id.toLong()
     }
 
-    override suspend fun renameVoiceRecording(id: Int, newName: String) {
+    override suspend fun renameVoiceRecording(id: Int, newName: String, updatedAt: Long) {
         val idx = voiceRecordings.indexOfFirst { it.id == id }
         if (idx >= 0) {
-            voiceRecordings[idx] = voiceRecordings[idx].copy(name = newName)
+            voiceRecordings[idx] = voiceRecordings[idx].copy(name = newName, updatedAt = updatedAt)
         }
     }
 
@@ -98,12 +150,42 @@ class MockDao : WorkspaceDao {
         voiceRecordings.removeAll { it.id == id }
     }
 
+    override suspend fun softDeleteVoiceRecordingById(id: Int, updatedAt: Long) {
+        val idx = voiceRecordings.indexOfFirst { it.id == id }
+        if (idx >= 0) {
+            voiceRecordings[idx] = voiceRecordings[idx].copy(isDeleted = true, updatedAt = updatedAt)
+        }
+    }
+
     override suspend fun deleteVoiceRecordingByPath(filePath: String) {
         voiceRecordings.removeAll { it.filePath == filePath }
     }
 
+    override suspend fun softDeleteVoiceRecordingByPath(filePath: String, updatedAt: Long) {
+        val idx = voiceRecordings.indexOfFirst { it.filePath == filePath }
+        if (idx >= 0) {
+            voiceRecordings[idx] = voiceRecordings[idx].copy(isDeleted = true, updatedAt = updatedAt)
+        }
+    }
+
     override suspend fun getVoiceRecordingByPath(filePath: String): VoiceRecordingEntity? {
-        return voiceRecordings.firstOrNull { it.filePath == filePath }
+        return voiceRecordings.firstOrNull { it.filePath == filePath && !it.isDeleted }
+    }
+
+    override suspend fun deleteForeignTranscriptions(uid: String) {
+        transcriptions.removeAll { it.ownerUid.isNotEmpty() && it.ownerUid != uid }
+    }
+
+    override suspend fun deleteForeignChatMessages(uid: String) {
+        chatMessages.removeAll { it.ownerUid.isNotEmpty() && it.ownerUid != uid }
+    }
+
+    override suspend fun deleteForeignQuizScores(uid: String) {
+        quizScores.removeAll { it.ownerUid.isNotEmpty() && it.ownerUid != uid }
+    }
+
+    override suspend fun deleteForeignVoiceRecordings(uid: String) {
+        voiceRecordings.removeAll { it.ownerUid.isNotEmpty() && it.ownerUid != uid }
     }
 }
 
@@ -340,5 +422,75 @@ class ExampleUnitTest {
         val msg404 = adapter.mapHttpError(com.example.utils.ByokProvider.OPENAI, 404)
         assertTrue(msg401.contains("401"))
         assertTrue(msg404.contains("404"))
+    }
+
+    @Test
+    fun testFirestoreSyncModelsOmitDocumentIdAndNullValuesAndUseServerTimestamps() {
+        val profile = com.example.data.cloud.CloudUserProfile(
+            id = "uid_123",
+            userId = "uid_123",
+            email = "learner@example.com",
+            displayName = "Abyssinia Learner",
+            darkMode = true,
+            appVersion = null
+        )
+        val profileCreate = profile.toCreateMap()
+        assertFalse("toCreateMap must NEVER write 'id' field", profileCreate.containsKey("id"))
+        assertFalse("toCreateMap must omit null optional fields", profileCreate.containsKey("appVersion"))
+        assertEquals(com.google.firebase.firestore.FieldValue.serverTimestamp(), profileCreate["createdAt"])
+        assertEquals(com.google.firebase.firestore.FieldValue.serverTimestamp(), profileCreate["updatedAt"])
+
+        val note = com.example.data.cloud.CloudStudyNote(
+            id = "note_abc",
+            userId = "uid_123",
+            title = "",
+            amharicText = "ሰላም",
+            englishTranslation = "Peace",
+            durationSeconds = -5L,
+            voiceClipName = null,
+            clientTimestamp = 1000L,
+            clientUpdatedAt = 2000L,
+            deleted = false
+        )
+        val noteCreate = note.toCreateMap()
+        assertFalse("CloudStudyNote toCreateMap must omit 'id'", noteCreate.containsKey("id"))
+        assertFalse("CloudStudyNote toCreateMap must omit null voiceClipName", noteCreate.containsKey("voiceClipName"))
+        assertEquals("Study Note", noteCreate["title"])
+        assertEquals(0L, noteCreate["durationSeconds"])
+        assertEquals(false, noteCreate["deleted"])
+    }
+
+    @Test
+    fun testSyncMergeRulesConflictAndDedupResolution() {
+        val unsyncedLocal = TranscriptionSession(
+            id = 1,
+            title = "Greetings",
+            amharicText = "ሰላም",
+            englishTranslation = "Peace",
+            durationSeconds = 4,
+            filePath = null,
+            timestamp = 100L,
+            cloudId = "",
+            ownerUid = "",
+            updatedAt = 500L,
+            isDeleted = false
+        )
+        val remoteNewer = com.example.data.cloud.CloudStudyNote(
+            id = "note_cloud_1",
+            userId = "uid_1",
+            title = "greetings",
+            amharicText = "ሰላም",
+            englishTranslation = "Peace",
+            durationSeconds = 4L,
+            clientTimestamp = 100L,
+            clientUpdatedAt = 600L,
+            deleted = false
+        )
+        assertTrue(com.example.data.cloud.SyncMergeRules.noteContentEquals(unsyncedLocal, remoteNewer) { it })
+        assertTrue(com.example.data.cloud.SyncMergeRules.shouldApplyRemoteNote(unsyncedLocal, remoteNewer))
+
+        val syncedNewerLocal = unsyncedLocal.copy(cloudId = "note_cloud_1", ownerUid = "uid_1", updatedAt = 900L)
+        assertFalse("Older remote snapshot must NOT overwrite newer local edit",
+            com.example.data.cloud.SyncMergeRules.shouldApplyRemoteNote(syncedNewerLocal, remoteNewer))
     }
 }

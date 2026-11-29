@@ -1,0 +1,286 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny all access by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    function isValidUserProfile(data) {
+      return data.userId is string && data.userId == request.auth.uid &&
+             data.email is string && data.email.size() <= 200 &&
+             data.displayName is string && data.displayName.size() <= 120 &&
+             data.darkMode is bool &&
+             data.offlineMode is bool &&
+             data.localEncryption is bool &&
+             data.sourceLang is string && data.sourceLang.size() >= 1 && data.sourceLang.size() <= 40 &&
+             data.targetLang is string && data.targetLang.size() >= 1 && data.targetLang.size() <= 40 &&
+             (!('appVersion' in data) || (data.appVersion is string && data.appVersion.size() <= 40));
+    }
+
+    function isValidStudyNote(data) {
+      return data.userId is string && data.userId == request.auth.uid &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+             data.amharicText is string && data.amharicText.size() <= 50000 &&
+             data.englishTranslation is string && data.englishTranslation.size() <= 50000 &&
+             data.durationSeconds is int && data.durationSeconds >= 0 && data.durationSeconds <= 86400 &&
+             (!('voiceClipName' in data) || (data.voiceClipName is string && data.voiceClipName.size() <= 200)) &&
+             data.clientTimestamp is int && data.clientTimestamp >= 0 &&
+             data.clientUpdatedAt is int && data.clientUpdatedAt >= 0 &&
+             data.deleted is bool;
+    }
+
+    function isValidChatMessage(data) {
+      return data.userId is string && data.userId == request.auth.uid &&
+             data.role in ['user', 'model'] &&
+             data.text is string && data.text.size() >= 1 && data.text.size() <= 20000 &&
+             data.clientTimestamp is int && data.clientTimestamp >= 0 &&
+             data.deleted is bool;
+    }
+
+    function isValidFlashcardMastery(data) {
+      return data.userId is string && data.userId == request.auth.uid &&
+             data.cardId is int && data.cardId >= 0 && data.cardId <= 10000 &&
+             data.mastered is bool &&
+             data.clientUpdatedAt is int && data.clientUpdatedAt >= 0;
+    }
+
+    function isValidQuizScore(data) {
+      return data.userId is string && data.userId == request.auth.uid &&
+             data.score is int && data.score >= 0 && data.score <= 1000 &&
+             data.totalQuestions is int && data.totalQuestions >= 1 && data.totalQuestions <= 1000 &&
+             data.percentage is int && data.percentage >= 0 && data.percentage <= 100 &&
+             data.clientTimestamp is int && data.clientTimestamp >= 0;
+    }
+
+    function isValidVoiceMetadata(data) {
+      return data.userId is string && data.userId == request.auth.uid &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 200 &&
+             data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 200 &&
+             data.durationSeconds is int && data.durationSeconds >= 0 && data.durationSeconds <= 86400 &&
+             data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 104857600 &&
+             data.clientCreatedAt is int && data.clientCreatedAt >= 0 &&
+             data.clientUpdatedAt is int && data.clientUpdatedAt >= 0 &&
+             data.deleted is bool;
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'email', 'displayName', 'darkMode', 'offlineMode',
+                         'localEncryption', 'sourceLang', 'targetLang', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'email', 'displayName', 'darkMode', 'offlineMode',
+                         'localEncryption', 'sourceLang', 'targetLang', 'appVersion',
+                         'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidTimestamp(incoming().createdAt) &&
+                       isValidTimestamp(incoming().updatedAt) &&
+                       isValidUserProfile(incoming());
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidUserProfile(incoming()) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       isValidTimestamp(incoming().updatedAt) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'email', 'displayName', 'darkMode', 'offlineMode',
+                         'localEncryption', 'sourceLang', 'targetLang', 'appVersion', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      match /transcriptions/{noteId} {
+        allow get: if isOwner(userId) && isValidId(noteId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(noteId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'title', 'amharicText', 'englishTranslation',
+                           'durationSeconds', 'clientTimestamp', 'clientUpdatedAt',
+                           'deleted', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'title', 'amharicText', 'englishTranslation',
+                           'durationSeconds', 'voiceClipName', 'clientTimestamp',
+                           'clientUpdatedAt', 'deleted', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         isValidStudyNote(incoming());
+
+        allow update: if isOwner(userId) &&
+                         isValidId(noteId) &&
+                         isValidStudyNote(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'title', 'amharicText', 'englishTranslation', 'durationSeconds',
+                           'voiceClipName', 'clientUpdatedAt', 'deleted', 'updatedAt'
+                         ]);
+
+        allow delete: if isOwner(userId) && isValidId(noteId);
+      }
+
+      match /chatMessages/{messageId} {
+        allow get: if isOwner(userId) && isValidId(messageId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(messageId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'role', 'text', 'clientTimestamp',
+                           'deleted', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'role', 'text', 'clientTimestamp',
+                           'deleted', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         isValidChatMessage(incoming());
+
+        allow update: if isOwner(userId) &&
+                         isValidId(messageId) &&
+                         isValidChatMessage(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'text', 'deleted', 'updatedAt'
+                         ]);
+
+        allow delete: if isOwner(userId) && isValidId(messageId);
+      }
+
+      match /flashcardMastery/{cardKey} {
+        allow get: if isOwner(userId) && isValidId(cardKey);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(cardKey) &&
+                         incoming().keys().hasAll([
+                           'userId', 'cardId', 'mastered', 'clientUpdatedAt',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'cardId', 'mastered', 'clientUpdatedAt',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         isValidFlashcardMastery(incoming());
+
+        allow update: if isOwner(userId) &&
+                         isValidId(cardKey) &&
+                         isValidFlashcardMastery(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'mastered', 'clientUpdatedAt', 'updatedAt'
+                         ]);
+
+        allow delete: if isOwner(userId) && isValidId(cardKey);
+      }
+
+      match /quizScores/{scoreId} {
+        allow get: if isOwner(userId) && isValidId(scoreId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(scoreId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'score', 'totalQuestions', 'percentage',
+                           'clientTimestamp', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'score', 'totalQuestions', 'percentage',
+                           'clientTimestamp', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         isValidQuizScore(incoming());
+
+        allow update: if isOwner(userId) &&
+                         isValidId(scoreId) &&
+                         isValidQuizScore(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'score', 'totalQuestions', 'percentage', 'updatedAt'
+                         ]);
+
+        allow delete: if isOwner(userId) && isValidId(scoreId);
+      }
+
+      match /voiceMetadata/{voiceId} {
+        allow get: if isOwner(userId) && isValidId(voiceId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(voiceId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'name', 'fileName', 'durationSeconds',
+                           'sizeBytes', 'clientCreatedAt', 'clientUpdatedAt',
+                           'deleted', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'name', 'fileName', 'durationSeconds',
+                           'sizeBytes', 'clientCreatedAt', 'clientUpdatedAt',
+                           'deleted', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidTimestamp(incoming().createdAt) &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         isValidVoiceMetadata(incoming());
+
+        allow update: if isOwner(userId) &&
+                         isValidId(voiceId) &&
+                         isValidVoiceMetadata(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         isValidTimestamp(incoming().updatedAt) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'name', 'durationSeconds', 'sizeBytes',
+                           'clientUpdatedAt', 'deleted', 'updatedAt'
+                         ]);
+
+        allow delete: if isOwner(userId) && isValidId(voiceId);
+      }
+    }
+  }
+}

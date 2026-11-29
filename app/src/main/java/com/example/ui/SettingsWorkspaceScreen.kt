@@ -23,10 +23,15 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.BuildConfig
+import com.example.data.cloud.CloudSyncUiState
 import com.example.utils.ByokProvider
 
 @Composable
-fun SettingsWorkspaceScreen(viewModel: WorkspaceViewModel) {
+fun SettingsWorkspaceScreen(
+    viewModel: WorkspaceViewModel,
+    onSignOut: (() -> Unit)? = null
+) {
     val context = LocalContext.current
     val scrollState = rememberScrollState()
 
@@ -38,6 +43,8 @@ fun SettingsWorkspaceScreen(viewModel: WorkspaceViewModel) {
     val transcriptions by viewModel.transcriptionsList.collectAsStateWithLifecycle()
     val chatMessages by viewModel.chatMessagesList.collectAsStateWithLifecycle()
     val securityStatus by viewModel.securityStatus.collectAsStateWithLifecycle()
+    val authenticatedUser by viewModel.authenticatedUser.collectAsStateWithLifecycle()
+    val cloudSyncState by viewModel.cloudSyncState.collectAsStateWithLifecycle()
 
     val byokKeys by viewModel.byokKeys.collectAsStateWithLifecycle()
     val isByokValidating by viewModel.isByokValidating.collectAsStateWithLifecycle()
@@ -81,6 +88,125 @@ fun SettingsWorkspaceScreen(viewModel: WorkspaceViewModel) {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
+        // Section: Google Account Cloud Sync & Wireless Updates
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("account_sync_card"),
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.12f))
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("☁️", fontSize = 20.sp)
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text("Account Sync & Wireless Updates", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    }
+                    Surface(
+                        color = when (cloudSyncState) {
+                            is CloudSyncUiState.Synced -> Color(0xFF10B981).copy(alpha = 0.14f)
+                            is CloudSyncUiState.Syncing -> MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                            is CloudSyncUiState.Error -> Color(0xFFEF4444).copy(alpha = 0.14f)
+                            CloudSyncUiState.LocalOnly -> MaterialTheme.colorScheme.surfaceVariant
+                        },
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        val badgeText = when (val st = cloudSyncState) {
+                            is CloudSyncUiState.Synced -> "Synced"
+                            is CloudSyncUiState.Syncing -> "Syncing..."
+                            is CloudSyncUiState.Error -> "Sync Error"
+                            CloudSyncUiState.LocalOnly -> "Local Only"
+                        }
+                        Text(
+                            text = badgeText,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = when (cloudSyncState) {
+                                is CloudSyncUiState.Synced -> Color(0xFF047857)
+                                is CloudSyncUiState.Syncing -> MaterialTheme.colorScheme.primary
+                                is CloudSyncUiState.Error -> Color(0xFFB91C1C)
+                                CloudSyncUiState.LocalOnly -> MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = authenticatedUser?.let { "Signed in as ${it.email.ifBlank { it.displayName }}" }
+                            ?: "Not signed in to Google Account",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp,
+                        modifier = Modifier.testTag("settings_account_email_text")
+                    )
+                    Text(
+                        text = when (val st = cloudSyncState) {
+                            is CloudSyncUiState.Synced -> "${st.summary} • Notes, flashcards, quiz scores, Tutor chat, voice clip list & dark mode restore after reinstall."
+                            is CloudSyncUiState.Syncing -> "Synchronizing your study workspace with Firestore..."
+                            is CloudSyncUiState.Error -> st.message
+                            CloudSyncUiState.LocalOnly -> "Notes remain in on-device Room database until signed in with Google."
+                        },
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = { viewModel.triggerCloudSyncNow() },
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .testTag("settings_sync_now_button"),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("☁️ Sync Now", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                    if (authenticatedUser != null || onSignOut != null) {
+                        OutlinedButton(
+                            onClick = { onSignOut?.invoke() },
+                            border = BorderStroke(1.dp, Color(0xFFEF4444).copy(alpha = 0.5f)),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFEF4444)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("settings_sign_out_button"),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text("Sign Out", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.08f))
+
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "📲 Wireless Updates (No USB Required)",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 12.sp
+                    )
+                    Text(
+                        text = "Installed Version: v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE}). Deploy new builds wirelessly via Google Play Internal Testing or Firebase App Distribution — no sideload APK permissions needed, and your synced study data stays preserved under your Google login.",
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
         // Section: Security & Keystore Diagnostic (Reads dynamic runtime configuration & KeyInfo)
         Card(
             modifier = Modifier.fillMaxWidth(),
@@ -663,7 +789,7 @@ fun SettingsWorkspaceScreen(viewModel: WorkspaceViewModel) {
             Column(modifier = Modifier.padding(16.dp)) {
                 Text("Amharic Study Workspace", fontWeight = FontWeight.Bold, fontSize = 13.sp)
                 Spacer(modifier = Modifier.height(4.dp))
-                Text("Version 2.0 • Android M3 Architecture • BYOK AI Workspace", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("Version ${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE}) • Android M3 • Cloud Sync & BYOK", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(modifier = Modifier.height(4.dp))
                 Text("Designed for Ethiopian language research, Ge'ez transcription, and digital study preservation.", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }

@@ -1,0 +1,163 @@
+{
+  "entities": {
+    "UserProfilePreferences": {
+      "title": "UserProfilePreferences",
+      "description": "Authenticated user's profile and synced study preferences.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID matching the document owner." },
+        "email": { "type": "string", "description": "Google account email address." },
+        "displayName": { "type": "string", "description": "Google account display name." },
+        "darkMode": { "type": "boolean", "description": "Persisted dark theme setting." },
+        "offlineMode": { "type": "boolean", "description": "Offline mode preference." },
+        "localEncryption": { "type": "boolean", "description": "Local Room AES-GCM encryption preference." },
+        "sourceLang": { "type": "string", "description": "Primary Ethiopian study language." },
+        "targetLang": { "type": "string", "description": "Default translation target language." },
+        "appVersion": { "type": "string", "description": "Last synced Android app version." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()." }
+      },
+      "required": [
+        "userId",
+        "email",
+        "displayName",
+        "darkMode",
+        "offlineMode",
+        "localEncryption",
+        "sourceLang",
+        "targetLang",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StudyNote": {
+      "title": "StudyNote",
+      "description": "User-owned Amharic/Ethiopian transcription or OCR study note synced across installs.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID." },
+        "title": { "type": "string", "description": "Study note title." },
+        "amharicText": { "type": "string", "description": "Native script text." },
+        "englishTranslation": { "type": "string", "description": "Optional translated text." },
+        "durationSeconds": { "type": "integer", "description": "Audio recording duration in seconds." },
+        "voiceClipName": { "type": "string", "description": "Associated local voice recording display name if present." },
+        "clientTimestamp": { "type": "integer", "description": "Original note creation epoch milliseconds." },
+        "clientUpdatedAt": { "type": "integer", "description": "Last local edit epoch milliseconds for deterministic sync conflict resolution." },
+        "deleted": { "type": "boolean", "description": "Soft-delete tombstone flag." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()." }
+      },
+      "required": [
+        "userId",
+        "title",
+        "amharicText",
+        "englishTranslation",
+        "durationSeconds",
+        "clientTimestamp",
+        "clientUpdatedAt",
+        "deleted",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TutorChatMessage": {
+      "title": "TutorChatMessage",
+      "description": "User-owned Tutor AI conversation turn.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID." },
+        "role": { "type": "string", "enum": ["user", "model"], "description": "Message speaker role." },
+        "text": { "type": "string", "description": "Message body." },
+        "clientTimestamp": { "type": "integer", "description": "Message creation epoch milliseconds." },
+        "deleted": { "type": "boolean", "description": "Soft-delete tombstone flag." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "role", "text", "clientTimestamp", "deleted", "createdAt", "updatedAt"]
+    },
+    "FlashcardProgress": {
+      "title": "FlashcardProgress",
+      "description": "Per-card mastery state for Ethiopic review flashcards.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID." },
+        "cardId": { "type": "integer", "description": "Flashcard numeric identifier." },
+        "mastered": { "type": "boolean", "description": "Whether the card is marked mastered." },
+        "clientUpdatedAt": { "type": "integer", "description": "Last toggle epoch milliseconds." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "cardId", "mastered", "clientUpdatedAt", "createdAt", "updatedAt"]
+    },
+    "QuizResult": {
+      "title": "QuizResult",
+      "description": "Completed practice quiz result.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID." },
+        "score": { "type": "integer", "description": "Correct answers count." },
+        "totalQuestions": { "type": "integer", "description": "Total quiz questions." },
+        "percentage": { "type": "integer", "description": "Score percentage 0..100." },
+        "clientTimestamp": { "type": "integer", "description": "Quiz completion epoch milliseconds." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "score", "totalQuestions", "percentage", "clientTimestamp", "createdAt", "updatedAt"]
+    },
+    "VoiceClipMetadata": {
+      "title": "VoiceClipMetadata",
+      "description": "Metadata for saved local voice clips synced to user account.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID." },
+        "name": { "type": "string", "description": "Display name chosen by the user." },
+        "fileName": { "type": "string", "description": "Original filename on device." },
+        "durationSeconds": { "type": "integer", "description": "Recording duration in seconds." },
+        "sizeBytes": { "type": "integer", "description": "Local file size in bytes." },
+        "clientCreatedAt": { "type": "integer", "description": "Recording creation epoch milliseconds." },
+        "clientUpdatedAt": { "type": "integer", "description": "Last rename/delete epoch milliseconds." },
+        "deleted": { "type": "boolean", "description": "Soft-delete tombstone flag." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()." }
+      },
+      "required": [
+        "userId",
+        "name",
+        "fileName",
+        "durationSeconds",
+        "sizeBytes",
+        "clientCreatedAt",
+        "clientUpdatedAt",
+        "deleted",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfilePreferences" },
+      "description": "Authenticated user's profile and study preferences."
+    },
+    "/users/{userId}/transcriptions/{noteId}": {
+      "schema": { "$ref": "#/entities/StudyNote" },
+      "description": "Synced study notes and transcriptions scoped to userId."
+    },
+    "/users/{userId}/chatMessages/{messageId}": {
+      "schema": { "$ref": "#/entities/TutorChatMessage" },
+      "description": "Synced Tutor AI chat history scoped to userId."
+    },
+    "/users/{userId}/flashcardMastery/{cardKey}": {
+      "schema": { "$ref": "#/entities/FlashcardProgress" },
+      "description": "Synced flashcard mastery records scoped to userId."
+    },
+    "/users/{userId}/quizScores/{scoreId}": {
+      "schema": { "$ref": "#/entities/QuizResult" },
+      "description": "Synced practice quiz results scoped to userId."
+    },
+    "/users/{userId}/voiceMetadata/{voiceId}": {
+      "schema": { "$ref": "#/entities/VoiceClipMetadata" },
+      "description": "Synced voice recording metadata scoped to userId."
+    }
+  }
+}
