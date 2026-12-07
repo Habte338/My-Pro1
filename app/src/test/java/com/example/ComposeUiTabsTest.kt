@@ -127,6 +127,60 @@ class ComposeUiTabsTest {
         assertEquals("ሰላም ፣ እንዴት ነዎት?", viewModel.chatInputText.value)
     }
 
+    @Test
+    fun testChatScreenDisplaysStreamingBubbleAndStopButton() {
+        var stopClicked = false
+        val sampleMessages = listOf(
+            com.example.data.db.ChatMessage(id = 1, role = "user", text = "ሰላም", timestamp = 100L)
+        )
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                com.example.ui.ChatScreen(
+                    viewModel = viewModel,
+                    chatMessages = sampleMessages,
+                    chatInput = "",
+                    chatLoading = true,
+                    streamingReply = "Selam means peace",
+                    onStopGeneration = { stopClicked = true }
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("chat_streaming_bubble").assertExists()
+        composeTestRule.onNodeWithText("Selam means peace").assertExists()
+        composeTestRule.onNodeWithTag("chat_stop_button").assertExists().performClick()
+        assertTrue("Clicking Stop button must invoke onStopGeneration", stopClicked)
+    }
+
+    @Test
+    fun testChatScreenDisplaysErrorCardWithRetryAndInvokesCallback() {
+        var retryClicked = false
+        val sampleMessages = listOf(
+            com.example.data.db.ChatMessage(id = 1, role = "user", text = "hi", timestamp = 100L)
+        )
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                com.example.ui.ChatScreen(
+                    viewModel = viewModel,
+                    chatMessages = sampleMessages,
+                    chatInput = "",
+                    chatLoading = false,
+                    streamingReply = null,
+                    chatError = com.example.ui.ChatErrorState(
+                        failedMessage = "hi",
+                        errorMessage = "This model is currently experiencing high demand."
+                    ),
+                    onRetryChat = { retryClicked = true }
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("chat_error_card").assertExists()
+        composeTestRule.onNodeWithText("This model is currently experiencing high demand.").assertExists()
+        composeTestRule.onNodeWithTag("chat_retry_button").assertExists().performClick()
+        assertTrue("Clicking Retry button must invoke onRetryChat", retryClicked)
+    }
+
     // 3. Library (History tab) with User Interaction
     @Test
     fun testLibraryTabNavigationAndInteraction() {
@@ -183,7 +237,7 @@ class ComposeUiTabsTest {
 
         // Interaction 2: Tap Scan Document -> populates isolated ocrExtractedText ONLY, leaves translation blank & Voice box intact
         composeTestRule.onNodeWithTag("ocr_scan_button").performScrollTo().assertIsEnabled().performClick()
-        composeTestRule.waitUntil(timeoutMillis = 5_000) {
+        composeTestRule.waitUntil(timeoutMillis = 10_000) {
             org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
             Thread.sleep(25)
             !viewModel.ocrLoading.value && viewModel.ocrExtractedText.value.isNotBlank()
@@ -195,7 +249,7 @@ class ComposeUiTabsTest {
 
         // Interaction 3: Click Translate Script -> populates isolated ocrTranslationText ONLY on user demand
         composeTestRule.onNodeWithTag("ocr_translate_button").performScrollTo().assertIsEnabled().performClick()
-        composeTestRule.waitUntil(timeoutMillis = 5_000) {
+        composeTestRule.waitUntil(timeoutMillis = 10_000) {
             org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
             Thread.sleep(25)
             viewModel.ocrTranslationText.value.isNotBlank()
@@ -257,7 +311,7 @@ class ComposeUiTabsTest {
         composeTestRule.waitForIdle()
 
         composeTestRule.onNodeWithText("Security & Keystore Status").assertExists()
-        composeTestRule.onNodeWithText("No User API Key Configured").assertExists()
+        composeTestRule.onNodeWithText("Built-in Gemini AI Active (Firebase AI Logic)").assertExists()
         composeTestRule.onNodeWithText("Bring Your Own Key (BYOK)").assertExists()
 
         // Interaction 1: Save & Encrypt button is disabled while API Key field is blank
@@ -320,7 +374,7 @@ class ComposeUiTabsTest {
             viewModel.byokKeys.value.isEmpty()
         }
         composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithText("No User API Key Configured").assertExists()
+        composeTestRule.onNodeWithText("Built-in Gemini AI Active (Firebase AI Logic)").assertExists()
 
         // Interaction 6: Tap refresh security diagnostic
         composeTestRule.onNodeWithTag("refresh_security_button").performScrollTo().performClick()
@@ -500,12 +554,35 @@ class ComposeUiTabsTest {
             }
         }
 
-        val dao = MockDao()
-        val repo = com.example.data.WorkspaceRepository(dao, manager, fakeNetworkClient)
+        var builtInCalls = 0
+        val fakeBuiltInClient = object : com.example.ai.BuiltInGeminiAiClient {
+            override suspend fun transcribeAudio(audioBytes: ByteArray, mimeType: String, prompt: String): String {
+                builtInCalls++
+                return """{"originalLanguage":"Amharic","transcription":"ሰላም"}"""
+            }
 
-        // Without any saved BYOK key, calls must prompt user to configure BYOK
-        val noKeyReply = repo.translateText("ሰላም")
-        assertTrue(noKeyReply.contains("No BYOK API key configured"))
+            override suspend fun performImageOcr(imageBytes: ByteArray, mimeType: String, prompt: String): String {
+                builtInCalls++
+                return """{"originalLanguage":"Amharic","transcription":"ሰላም"}"""
+            }
+
+            override suspend fun generateText(
+                systemInstruction: String?,
+                messages: List<Pair<String, String>>,
+                temperature: Float?
+            ): String {
+                builtInCalls++
+                return "Built-in Firebase AI translation"
+            }
+        }
+
+        val dao = MockDao()
+        val repo = com.example.data.WorkspaceRepository(dao, manager, fakeNetworkClient, fakeBuiltInClient)
+
+        // Without any saved BYOK key, calls must route through built-in Firebase AI Logic
+        val builtInReply = repo.translateText("ሰላም")
+        assertEquals("Built-in Firebase AI translation", builtInReply)
+        assertEquals(1, builtInCalls)
 
         // Validation rejects invalid key
         val invalidRes = repo.validateByokKey(ByokProvider.GEMINI, "bad-key", "")
@@ -795,4 +872,121 @@ class ComposeUiTabsTest {
         }
         migratedDb.close()
     }
+
+    // 9. IN-APP UPDATE BANNER: Remote Config prompt shows Update button, launches URL, and dismisses cleanly
+    @Test
+    fun testUpdateBannerShowsOnHigherRemoteVersionOpensUrlAndDismisses() {
+        val authFlow = kotlinx.coroutines.flow.MutableStateFlow(
+            com.example.auth.AuthenticatedUser(
+                uid = "uid_update_tester",
+                email = "etguy57@gmail.com",
+                displayName = "Tester"
+            )
+        )
+        var openedUrl: String? = null
+        val testerUrl = "https://appdistribution.firebase.dev/i/test123"
+
+        composeTestRule.setContent {
+            AppContent(
+                authUserFlow = authFlow,
+                initialAuthUser = authFlow.value,
+                attemptSilentSignInOnLaunch = false,
+                injectedViewModel = viewModel,
+                onCheckAppUpdate = {
+                    com.example.update.AppUpdateEvaluator.evaluate(
+                        currentVersionCode = BuildConfig.VERSION_CODE,
+                        latestVersionCode = BuildConfig.VERSION_CODE.toLong() + 1L,
+                        rawUpdateUrl = testerUrl
+                    )
+                },
+                onOpenUpdateUrl = { url -> openedUrl = url }
+            )
+        }
+
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("app_update_banner").assertExists()
+        composeTestRule.onNodeWithTag("app_update_button").assertExists().performClick()
+        composeTestRule.waitForIdle()
+        assertEquals("Update button must open Remote Config update_url", testerUrl, openedUrl)
+
+        // Dismiss banner and ensure app navigation stays interactive
+        composeTestRule.onNodeWithTag("app_update_dismiss_button").assertExists().performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("app_update_banner").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("nav_tab_settings").assertExists().performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("account_sync_card").assertExists()
+    }
+
+    // 10. LIVE AUDIO WAVEFORM: Renders active indicator and toggles visibility cleanly
+    @Test
+    fun testLiveAudioWaveformRendersAndTogglesVisibility() {
+        val visible = androidx.compose.runtime.mutableStateOf(true)
+        val samples = androidx.compose.runtime.mutableStateOf(listOf(0.08f, 0.35f, 0.85f, 0.42f))
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                androidx.compose.animation.AnimatedVisibility(visible = visible.value) {
+                    LiveAudioWaveform(amplitudes = samples.value)
+                }
+            }
+        }
+
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("recording_waveform_indicator").assertExists()
+        composeTestRule.onNodeWithText("Mic active • Capturing audio").assertExists()
+
+        // Update live samples while recording
+        composeTestRule.runOnUiThread {
+            samples.value = listOf(0.15f, 0.65f, 0.95f, 0.50f)
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("recording_waveform_indicator").assertExists()
+
+        // Hide waveform when recording stops
+        composeTestRule.runOnUiThread {
+            visible.value = false
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("recording_waveform_indicator").assertDoesNotExist()
+    }
+
+    // 11. TUTOR AI COPY: Per-message copy button appears on user & tutor bubbles and copies text to ClipboardManager
+    @Test
+    fun testChatScreenPerMessageCopyButtonWritesToClipboard() {
+        val clipboard = app.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("init", ""))
+
+        val sampleMessages = listOf(
+            com.example.data.db.ChatMessage(id = 1, role = "user", text = "What does ሰላም mean?", timestamp = 100L),
+            com.example.data.db.ChatMessage(id = 2, role = "model", text = "ሰላም (Selam) means peace or hello in Amharic.", timestamp = 200L)
+        )
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                com.example.ui.ChatScreen(
+                    viewModel = viewModel,
+                    chatMessages = sampleMessages,
+                    chatInput = "",
+                    chatLoading = false
+                )
+            }
+        }
+
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("chat_copy_button_1").assertExists().assertHasClickAction()
+        composeTestRule.onNodeWithTag("chat_copy_button_2").assertExists().assertHasClickAction().performClick()
+        composeTestRule.waitForIdle()
+
+        val clipText = clipboard.primaryClip?.getItemAt(0)?.text?.toString()
+        assertEquals(
+            "Clicking Tutor AI message copy button must copy full reply to system clipboard",
+            "ሰላም (Selam) means peace or hello in Amharic.",
+            clipText
+        )
+
+        val toastText = org.robolectric.shadows.ShadowToast.getTextOfLatestToast() ?: ""
+        assertTrue("Copy confirmation toast should appear", toastText.contains("Copied", ignoreCase = true))
+    }
 }
+

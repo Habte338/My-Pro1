@@ -1,7 +1,11 @@
 package com.example.data.api
 
+import com.example.ai.FirebaseAiService
 import com.example.utils.ByokProvider
 import com.example.utils.DecryptedByokConfig
+import com.example.utils.KeystoreCryptoManager
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -9,12 +13,24 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import retrofit2.HttpException
+import java.io.IOException
 import java.net.SocketTimeoutException
 
 sealed class KeyValidationResult {
     data object Valid : KeyValidationResult()
     data class Invalid(val reason: String) : KeyValidationResult()
 }
+
+/**
+ * Raised when a BYOK request fails due to temporary service demand, timeouts, network errors,
+ * or unavailable model aliases so the repository can safely fail over to built-in Firebase AI.
+ * Never used for HTTP 400/401/403 authentication or malformed request errors.
+ */
+class TransientByokException(
+    message: String,
+    val httpCode: Int? = null,
+    cause: Throwable? = null
+) : IllegalStateException(message, cause)
 
 interface ByokNetworkClient {
     suspend fun validateKey(provider: ByokProvider, apiKey: String, modelId: String): KeyValidationResult
@@ -30,15 +46,25 @@ interface ByokNetworkClient {
         mimeType: String,
         prompt: String
     ): String
+
+    suspend fun transcribeAudio(
+        config: DecryptedByokConfig,
+        audioBytes: ByteArray,
+        mimeType: String,
+        prompt: String
+    ): String {
+        throw TransientByokException("${config.provider.displayName} client does not implement audio transcription.")
+    }
 }
 
 /**
  * Provider-specific BYOK adapter formatting outbound requests for Google Gemini, OpenAI,
- * and Anthropic using strict header authentication and sanitized error handling.
+ * and Anthropic using strict header authentication, retry/model fallback, and sanitized error handling.
  */
 class ByokProviderAdapter(
     private val httpClient: OkHttpClient = RetrofitClient.okHttpClient,
-    private val geminiService: GeminiApiService = RetrofitClient.service
+    private val geminiService: GeminiApiService = RetrofitClient.service,
+    private val retryDelayMs: Long = 1_200L
 ) : ByokNetworkClient {
 
     companion object {
@@ -46,6 +72,151 @@ class ByokProviderAdapter(
         private const val ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
         private const val ANTHROPIC_VERSION = "2023-06-01"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+    }
+
+    private fun isTransientHttpCode(code: Int): Boolean =
+        code == 429 || code == 500 || code == 502 || code == 503 || code == 504
+
+    private fun geminiCandidateModels(configuredModel: String): List<String> =
+        listOf(
+            configuredModel.trim(),
+            FirebaseAiService.DEFAULT_MODEL,
+            FirebaseAiService.FALLBACK_MODEL,
+            FirebaseAiService.BACKUP_MODEL
+        ).filter { it.isNotBlank() }.distinct()
+
+    private suspend fun <T> executeGeminiWithRetryAndFallback(
+        config: DecryptedByokConfig,
+        timeoutErrorMessage: String,
+        block: suspend (activeModel: String) -> T
+    ): T {
+        val defaultModel = config.modelId.ifBlank { config.provider.defaultModel }
+        val candidates = geminiCandidateModels(defaultModel)
+        require(candidates.isNotEmpty()) { "No model configured for ${config.provider.displayName}." }
+
+        var lastTransient: TransientByokException? = null
+
+        for ((index, candidate) in candidates.withIndex()) {
+            val hasNext = index < candidates.lastIndex
+            var attempt = 0
+            while (attempt < 2) {
+                try {
+                    return block(candidate)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: HttpException) {
+                    val code = e.code()
+                    if (code == 400 || code == 401 || code == 403) {
+                        throw IllegalStateException(mapHttpError(config.provider, code))
+                    }
+                    if (code == 404) {
+                        lastTransient = TransientByokException(mapHttpError(config.provider, code), code, e)
+                        break // Advance immediately to next fallback Gemini model
+                    }
+                    if (isTransientHttpCode(code)) {
+                        lastTransient = TransientByokException(mapHttpError(config.provider, code), code, e)
+                        if (attempt == 0) {
+                            attempt++
+                            if (retryDelayMs > 0L) delay(retryDelayMs)
+                            continue
+                        }
+                        break
+                    }
+                    throw IllegalStateException(mapHttpError(config.provider, code))
+                } catch (e: SocketTimeoutException) {
+                    lastTransient = TransientByokException(timeoutErrorMessage, null, e)
+                    if (attempt == 0) {
+                        attempt++
+                        if (retryDelayMs > 0L) delay(retryDelayMs)
+                        continue
+                    }
+                    break
+                } catch (e: IOException) {
+                    lastTransient = TransientByokException(sanitizeErrorMessage(e.message, config.apiKey), null, e)
+                    if (attempt == 0) {
+                        attempt++
+                        if (retryDelayMs > 0L) delay(retryDelayMs)
+                        continue
+                    }
+                    break
+                } catch (e: TransientByokException) {
+                    lastTransient = e
+                    if (e.httpCode == 404) break
+                    if (attempt == 0) {
+                        attempt++
+                        if (retryDelayMs > 0L) delay(retryDelayMs)
+                        continue
+                    }
+                    break
+                }
+            }
+            if (!hasNext && lastTransient != null) {
+                throw lastTransient
+            }
+        }
+
+        throw lastTransient ?: TransientByokException("No Gemini models available.")
+    }
+
+    private suspend fun <T> executeOkHttpWithRetry(
+        config: DecryptedByokConfig,
+        timeoutErrorMessage: String,
+        buildRequest: () -> Request,
+        parseBody: (String) -> T
+    ): T {
+        var attempt = 0
+        var lastTransient: TransientByokException? = null
+        while (attempt < 2) {
+            try {
+                httpClient.newCall(buildRequest()).execute().use { resp ->
+                    val bodyStr = resp.body?.string().orEmpty()
+                    if (resp.isSuccessful) {
+                        return parseBody(bodyStr)
+                    }
+                    val code = resp.code
+                    val msg = mapHttpError(config.provider, code)
+                    if (isTransientHttpCode(code)) {
+                        lastTransient = TransientByokException(msg, code)
+                        if (attempt == 0) {
+                            attempt++
+                            if (retryDelayMs > 0L) delay(retryDelayMs)
+                            return@use
+                        }
+                        throw lastTransient!!
+                    }
+                    throw IllegalStateException(msg)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: TransientByokException) {
+                if (attempt == 0) {
+                    lastTransient = e
+                    attempt++
+                    if (retryDelayMs > 0L) delay(retryDelayMs)
+                    continue
+                }
+                throw e
+            } catch (e: SocketTimeoutException) {
+                val err = TransientByokException(timeoutErrorMessage, null, e)
+                if (attempt == 0) {
+                    lastTransient = err
+                    attempt++
+                    if (retryDelayMs > 0L) delay(retryDelayMs)
+                    continue
+                }
+                throw err
+            } catch (e: IOException) {
+                val err = TransientByokException(sanitizeErrorMessage(e.message, config.apiKey), null, e)
+                if (attempt == 0) {
+                    lastTransient = err
+                    attempt++
+                    if (retryDelayMs > 0L) delay(retryDelayMs)
+                    continue
+                }
+                throw err
+            }
+        }
+        throw lastTransient ?: TransientByokException("${config.provider.displayName} request failed.")
     }
 
     override suspend fun validateKey(
@@ -110,6 +281,8 @@ class ByokProviderAdapter(
                     }
                 }
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             KeyValidationResult.Invalid("Validation request failed: ${sanitizeErrorMessage(e.message, cleanKey)}")
         }
@@ -122,6 +295,7 @@ class ByokProviderAdapter(
     ): String {
         val model = config.modelId.ifBlank { config.provider.defaultModel }
         require(model.isNotBlank()) { "No model configured for ${config.provider.displayName}." }
+        val timeoutMessage = "${config.provider.displayName} request timed out. Check connection or try a faster model ID."
 
         return try {
             when (config.provider) {
@@ -130,16 +304,19 @@ class ByokProviderAdapter(
                         Content(role = role, parts = listOf(Part(text = text)))
                     }
                     val sys = systemInstruction?.let { Content(parts = listOf(Part(text = it))) }
-                    val response = geminiService.generateContent(
-                        model = model,
-                        apiKey = config.apiKey,
-                        request = GeminiRequest(
-                            contents = contents,
-                            generationConfig = GenerationConfig(maxOutputTokens = 2048),
-                            systemInstruction = sys
+                    executeGeminiWithRetryAndFallback(config, timeoutMessage) { activeModel ->
+                        val response = geminiService.generateContent(
+                            model = activeModel,
+                            apiKey = config.apiKey,
+                            request = GeminiRequest(
+                                contents = contents,
+                                generationConfig = GenerationConfig(maxOutputTokens = 2048),
+                                systemInstruction = sys
+                            )
                         )
-                    )
-                    response.extractText() ?: "Empty response from Gemini."
+                        response.extractText()
+                            ?: throw TransientByokException("Empty response from Gemini.")
+                    }
                 }
                 ByokProvider.OPENAI -> {
                     val payload = JSONObject().apply {
@@ -160,16 +337,17 @@ class ByokProviderAdapter(
                         }
                         put("messages", msgArray)
                     }
-                    val req = Request.Builder()
-                        .url("$OPENAI_BASE_URL/chat/completions")
-                        .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
-                        .addHeader("Authorization", "Bearer ${config.apiKey}")
-                        .build()
-                    httpClient.newCall(req).execute().use { resp ->
-                        val bodyStr = resp.body?.string().orEmpty()
-                        if (!resp.isSuccessful) {
-                            throw IllegalStateException(mapHttpError(config.provider, resp.code))
+                    executeOkHttpWithRetry(
+                        config = config,
+                        timeoutErrorMessage = timeoutMessage,
+                        buildRequest = {
+                            Request.Builder()
+                                .url("$OPENAI_BASE_URL/chat/completions")
+                                .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                                .addHeader("Authorization", "Bearer ${config.apiKey}")
+                                .build()
                         }
+                    ) { bodyStr ->
                         val json = JSONObject(bodyStr)
                         val content = json.optJSONArray("choices")
                             ?.optJSONObject(0)
@@ -195,17 +373,18 @@ class ByokProviderAdapter(
                         }
                         put("messages", msgArray)
                     }
-                    val req = Request.Builder()
-                        .url("$ANTHROPIC_BASE_URL/messages")
-                        .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
-                        .addHeader("x-api-key", config.apiKey)
-                        .addHeader("anthropic-version", ANTHROPIC_VERSION)
-                        .build()
-                    httpClient.newCall(req).execute().use { resp ->
-                        val bodyStr = resp.body?.string().orEmpty()
-                        if (!resp.isSuccessful) {
-                            throw IllegalStateException(mapHttpError(config.provider, resp.code))
+                    executeOkHttpWithRetry(
+                        config = config,
+                        timeoutErrorMessage = timeoutMessage,
+                        buildRequest = {
+                            Request.Builder()
+                                .url("$ANTHROPIC_BASE_URL/messages")
+                                .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                                .addHeader("x-api-key", config.apiKey)
+                                .addHeader("anthropic-version", ANTHROPIC_VERSION)
+                                .build()
                         }
+                    ) { bodyStr ->
                         val json = JSONObject(bodyStr)
                         val contentArr = json.optJSONArray("content")
                         val textBuilder = StringBuilder()
@@ -222,12 +401,14 @@ class ByokProviderAdapter(
                     }
                 }
             }
-        } catch (e: HttpException) {
-            throw IllegalStateException(mapHttpError(config.provider, e.code()))
-        } catch (_: SocketTimeoutException) {
-            throw IllegalStateException("${config.provider.displayName} request timed out. Check connection or try a faster model ID.")
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: TransientByokException) {
+            throw e
+        } catch (e: IllegalStateException) {
+            throw e
         } catch (e: Exception) {
-            throw IllegalStateException(sanitizeErrorMessage(e.message, config.apiKey))
+            throw IllegalStateException(sanitizeErrorMessage(e.message, config.apiKey), e)
         }
     }
 
@@ -239,6 +420,7 @@ class ByokProviderAdapter(
     ): String {
         val model = config.modelId.ifBlank { config.provider.defaultModel }
         require(model.isNotBlank()) { "No model configured for ${config.provider.displayName}." }
+        val timeoutMessage = "${config.provider.displayName} OCR timed out. Try a cropped image or faster model ID."
 
         return try {
             when (config.provider) {
@@ -258,8 +440,11 @@ class ByokProviderAdapter(
                             responseMimeType = "application/json"
                         )
                     )
-                    val response = geminiService.generateContent(model, config.apiKey, request)
-                    response.extractText() ?: throw IllegalStateException("OCR returned an empty response.")
+                    executeGeminiWithRetryAndFallback(config, timeoutMessage) { activeModel ->
+                        val response = geminiService.generateContent(activeModel, config.apiKey, request)
+                        response.extractText()
+                            ?: throw TransientByokException("OCR returned an empty response.")
+                    }
                 }
                 ByokProvider.OPENAI -> {
                     val contentArr = JSONArray().apply {
@@ -284,16 +469,17 @@ class ByokProviderAdapter(
                             })
                         })
                     }
-                    val req = Request.Builder()
-                        .url("$OPENAI_BASE_URL/chat/completions")
-                        .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
-                        .addHeader("Authorization", "Bearer ${config.apiKey}")
-                        .build()
-                    httpClient.newCall(req).execute().use { resp ->
-                        val bodyStr = resp.body?.string().orEmpty()
-                        if (!resp.isSuccessful) {
-                            throw IllegalStateException(mapHttpError(config.provider, resp.code))
+                    executeOkHttpWithRetry(
+                        config = config,
+                        timeoutErrorMessage = timeoutMessage,
+                        buildRequest = {
+                            Request.Builder()
+                                .url("$OPENAI_BASE_URL/chat/completions")
+                                .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                                .addHeader("Authorization", "Bearer ${config.apiKey}")
+                                .build()
                         }
+                    ) { bodyStr ->
                         val json = JSONObject(bodyStr)
                         json.optJSONArray("choices")
                             ?.optJSONObject(0)
@@ -301,7 +487,7 @@ class ByokProviderAdapter(
                             ?.optString("content", "")
                             ?.trim()
                             ?.ifEmpty { null }
-                            ?: throw IllegalStateException("OCR returned an empty response.")
+                            ?: throw TransientByokException("OCR returned an empty response.")
                     }
                 }
                 ByokProvider.ANTHROPIC -> {
@@ -329,17 +515,18 @@ class ByokProviderAdapter(
                             })
                         })
                     }
-                    val req = Request.Builder()
-                        .url("$ANTHROPIC_BASE_URL/messages")
-                        .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
-                        .addHeader("x-api-key", config.apiKey)
-                        .addHeader("anthropic-version", ANTHROPIC_VERSION)
-                        .build()
-                    httpClient.newCall(req).execute().use { resp ->
-                        val bodyStr = resp.body?.string().orEmpty()
-                        if (!resp.isSuccessful) {
-                            throw IllegalStateException(mapHttpError(config.provider, resp.code))
+                    executeOkHttpWithRetry(
+                        config = config,
+                        timeoutErrorMessage = timeoutMessage,
+                        buildRequest = {
+                            Request.Builder()
+                                .url("$ANTHROPIC_BASE_URL/messages")
+                                .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                                .addHeader("x-api-key", config.apiKey)
+                                .addHeader("anthropic-version", ANTHROPIC_VERSION)
+                                .build()
                         }
+                    ) { bodyStr ->
                         val json = JSONObject(bodyStr)
                         val arr = json.optJSONArray("content")
                         val sb = StringBuilder()
@@ -352,16 +539,67 @@ class ByokProviderAdapter(
                             }
                         }
                         sb.toString().trim().ifEmpty { null }
-                            ?: throw IllegalStateException("OCR returned an empty response.")
+                            ?: throw TransientByokException("OCR returned an empty response.")
                     }
                 }
             }
-        } catch (e: HttpException) {
-            throw IllegalStateException(mapHttpError(config.provider, e.code()))
-        } catch (_: SocketTimeoutException) {
-            throw IllegalStateException("${config.provider.displayName} OCR timed out. Try a cropped image or faster model ID.")
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: TransientByokException) {
+            throw e
+        } catch (e: IllegalStateException) {
+            throw e
         } catch (e: Exception) {
-            throw IllegalStateException(sanitizeErrorMessage(e.message, config.apiKey))
+            throw IllegalStateException(sanitizeErrorMessage(e.message, config.apiKey), e)
+        }
+    }
+
+    override suspend fun transcribeAudio(
+        config: DecryptedByokConfig,
+        audioBytes: ByteArray,
+        mimeType: String,
+        prompt: String
+    ): String {
+        if (config.provider != ByokProvider.GEMINI) {
+            throw IllegalStateException("${config.provider.displayName} does not support multimodal audio transcription.")
+        }
+        val model = config.modelId.ifBlank { config.provider.defaultModel }
+        require(model.isNotBlank()) { "No model configured for ${config.provider.displayName}." }
+
+        val base64Bytes = KeystoreCryptoManager.SafeBase64.encodeToString(audioBytes)
+        val request = GeminiRequest(
+            contents = listOf(
+                Content(
+                    parts = listOf(
+                        Part(text = prompt),
+                        Part(inlineData = InlineData(mimeType = mimeType, data = base64Bytes))
+                    )
+                )
+            ),
+            generationConfig = GenerationConfig(
+                temperature = 0.1f,
+                maxOutputTokens = 8192,
+                responseMimeType = "application/json"
+            )
+        )
+
+        return try {
+            executeGeminiWithRetryAndFallback(
+                config = config,
+                timeoutErrorMessage = "Audio transcription timed out. Please check your connection and try again."
+            ) { activeModel ->
+                val response = geminiService.generateContent(activeModel, config.apiKey, request)
+                response.extractText()
+                    ?: throw TransientByokException("Voice transcription returned an empty response.")
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: TransientByokException) {
+            throw e
+        } catch (e: IllegalStateException) {
+            throw e
+        } catch (e: Exception) {
+            throw IllegalStateException(sanitizeErrorMessage(e.message, config.apiKey), e)
         }
     }
 
@@ -371,6 +609,7 @@ class ByokProviderAdapter(
             401, 403 -> "${provider.displayName} authentication failed (HTTP $code). Verify your API key."
             404 -> "${provider.displayName} model not found (HTTP 404). Check the Model ID in Settings."
             429 -> "${provider.displayName} rate limit or quota exceeded (HTTP 429)."
+            500, 502, 503, 504 -> "${provider.displayName} is temporarily busy or unavailable (HTTP $code). Please try again in a moment."
             else -> "${provider.displayName} returned HTTP $code."
         }
     }

@@ -42,6 +42,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -52,6 +53,11 @@ import java.io.File
 import java.util.Locale
 
 private val Context.userPrefsDataStore by preferencesDataStore(name = "user_study_prefs")
+
+data class ChatErrorState(
+    val failedMessage: String,
+    val errorMessage: String
+)
 
 class WorkspaceViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -285,6 +291,9 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     private val _recordingDuration = MutableStateFlow(0)
     val recordingDuration: StateFlow<Int> = _recordingDuration.asStateFlow()
 
+    private val _recordingAmplitudes = MutableStateFlow<List<Float>>(emptyList())
+    val recordingAmplitudes: StateFlow<List<Float>> = _recordingAmplitudes.asStateFlow()
+
     private val _transcriptionLoading = MutableStateFlow(false)
     val transcriptionLoading: StateFlow<Boolean> = _transcriptionLoading.asStateFlow()
 
@@ -336,6 +345,14 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val _chatLoading = MutableStateFlow(false)
     val chatLoading: StateFlow<Boolean> = _chatLoading.asStateFlow()
+
+    private val _streamingChatReply = MutableStateFlow<String?>(null)
+    val streamingChatReply: StateFlow<String?> = _streamingChatReply.asStateFlow()
+
+    private val _chatErrorState = MutableStateFlow<ChatErrorState?>(null)
+    val chatErrorState: StateFlow<ChatErrorState?> = _chatErrorState.asStateFlow()
+
+    private var activeChatJob: Job? = null
 
     private val _chatInputText = MutableStateFlow("")
     val chatInputText: StateFlow<String> = _chatInputText.asStateFlow()
@@ -394,6 +411,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     val batchProgressMessage: StateFlow<String> = _batchProgressMessage.asStateFlow()
 
     private var recordTimerJob: Job? = null
+    private var amplitudeSamplerJob: Job? = null
     private var activeProcessJob: Job? = null
     private var recordedFile: File? = null
 
@@ -401,6 +419,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         super.onCleared()
         syncStateObserverJob?.cancel()
         recordTimerJob?.cancel()
+        amplitudeSamplerJob?.cancel()
         activeProcessJob?.cancel()
         audioPlayer.stop()
         try {
@@ -954,6 +973,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 _activeAudioSizeKb.value = null
                 _isRecording.value = true
                 _recordingDuration.value = 0
+                _recordingAmplitudes.value = List(AudioRecorder.WAVEFORM_BAR_COUNT) { AudioRecorder.MIN_BAR_AMPLITUDE }
                 _statusMessage.value = "Recording Amharic voice..."
 
                 recordTimerJob?.cancel()
@@ -963,7 +983,20 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                         _recordingDuration.value += 1
                     }
                 }
+
+                amplitudeSamplerJob?.cancel()
+                amplitudeSamplerJob = viewModelScope.launch {
+                    while (_isRecording.value) {
+                        val sample = audioRecorder.sampleNormalizedAmplitude()
+                        _recordingAmplitudes.value = AudioRecorder.appendWaveformSample(
+                            history = _recordingAmplitudes.value,
+                            sample = sample
+                        )
+                        delay(75)
+                    }
+                }
             } else {
+                _recordingAmplitudes.value = emptyList()
                 _statusMessage.value = "Failed to open microphone. Check permissions."
             }
         }
@@ -972,7 +1005,9 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     fun stopAndProcessRecording() {
         viewModelScope.launch {
             recordTimerJob?.cancel()
+            amplitudeSamplerJob?.cancel()
             _isRecording.value = false
+            _recordingAmplitudes.value = emptyList()
             val duration = _recordingDuration.value
             val fileObj = audioRecorder.stopRecording()
             if (fileObj != null && fileObj.exists() && fileObj.length() > 0) {
@@ -1295,7 +1330,13 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     _statusMessage.value = "Offline transcription ready! Tap Translate Text when needed."
                 } else {
                     val result = withContext(Dispatchers.IO) {
-                        repository.transcribeAndDetectAudio(file, _selectedSourceLang.value)
+                        repository.transcribeAndDetectAudio(
+                            audioFile = file,
+                            sourceLangHint = _selectedSourceLang.value,
+                            onProgress = { progressMsg ->
+                                _statusMessage.value = progressMsg
+                            }
+                        )
                     }
                     val elapsedSec = String.format(Locale.US, "%.1fs", (System.currentTimeMillis() - startMs) / 1000.0)
                     if (result.error != null) {
@@ -1341,6 +1382,8 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     _activeTranslationText.value = translationResult
                     _statusMessage.value = "Translated to $dest."
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 _statusMessage.value = "Translation Error: ${e.message}"
             } finally {
@@ -1371,6 +1414,8 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     _ocrTranslationText.value = translationResult
                     _statusMessage.value = "OCR text translated to $dest."
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 _statusMessage.value = "OCR Translation Error: ${e.message}"
             } finally {
@@ -1389,7 +1434,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             _studyBreakdownLoading.value = true
             try {
                 if (_isOfflineMode.value) {
-                    _studyBreakdownText.value = "• Offline Study Mode: Connect online with your BYOK key for AI vocabulary & grammar breakdown."
+                    _studyBreakdownText.value = "• Offline Study Mode: Connect online to use built-in Gemini AI vocabulary & grammar breakdown."
                 } else {
                     val src = _detectedLanguage.value ?: _selectedSourceLang.value
                     val breakdown = withContext(Dispatchers.IO) {
@@ -1397,6 +1442,8 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                     _studyBreakdownText.value = breakdown
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 _statusMessage.value = "Study Breakdown Error: ${e.message}"
             } finally {
@@ -1415,7 +1462,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             _ocrBreakdownLoading.value = true
             try {
                 if (_isOfflineMode.value) {
-                    _ocrBreakdownText.value = "• Offline Study Mode: Connect online with your BYOK key for AI vocabulary & grammar breakdown."
+                    _ocrBreakdownText.value = "• Offline Study Mode: Connect online to use built-in Gemini AI vocabulary & grammar breakdown."
                 } else {
                     val src = _ocrDetectedLanguage.value ?: _selectedSourceLang.value
                     val breakdown = withContext(Dispatchers.IO) {
@@ -1423,6 +1470,8 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                     _ocrBreakdownText.value = breakdown
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 _statusMessage.value = "OCR Study Breakdown Error: ${e.message}"
             } finally {
@@ -1944,12 +1993,15 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         _statusMessage.value = "Session note cleared from DB."
     }
 
-    // Chatbot Features
+    // Chatbot Features (Live Streaming + Stop/Cancel + Inline Retry + Room/Firestore Persistence)
     fun sendChatMessage() {
         val message = _chatInputText.value.trim()
         if (message.isBlank()) return
 
-        viewModelScope.launch {
+        activeChatJob?.cancel()
+        _chatErrorState.value = null
+        activeChatJob = viewModelScope.launch {
+            val currentHistory = chatMessagesList.value
             val userMsg = ChatMessage(
                 role = "user",
                 text = message,
@@ -1961,43 +2013,105 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             syncCoordinator?.pushChatMessageAsync(userMsg)
 
             _chatInputText.value = ""
-            _chatLoading.value = true
-            _statusMessage.value = "AI Assistant thinking..."
-
-            try {
-                val currentHistory = chatMessagesList.value
-                val botReply = withContext(Dispatchers.IO) {
-                    repository.generateChatResponse(message, currentHistory)
-                }
-
-                val modelMsg = ChatMessage(
-                    role = "model",
-                    text = botReply,
-                    timestamp = System.currentTimeMillis(),
-                    cloudId = FirestoreSyncRepository.generateCloudId("chat"),
-                    ownerUid = _authenticatedUser.value?.uid.orEmpty()
-                )
-                repository.insertRawChatMessage(modelMsg)
-                syncCoordinator?.pushChatMessageAsync(modelMsg)
-                _statusMessage.value = null
-            } catch (e: Exception) {
-                _statusMessage.value = "AI Tutor failed to respond: ${e.message}"
-                val errMsg = ChatMessage(
-                    role = "model",
-                    text = "Sorry, I had trouble generating a reply. Connection Error: ${e.message}",
-                    timestamp = System.currentTimeMillis(),
-                    cloudId = FirestoreSyncRepository.generateCloudId("chat"),
-                    ownerUid = _authenticatedUser.value?.uid.orEmpty()
-                )
-                repository.insertRawChatMessage(errMsg)
-                syncCoordinator?.pushChatMessageAsync(errMsg)
-            } finally {
-                _chatLoading.value = false
-            }
+            streamTutorReply(message = message, history = currentHistory)
         }
     }
 
+    fun retryLastChatMessage() {
+        val pendingError = _chatErrorState.value ?: return
+        activeChatJob?.cancel()
+        _chatErrorState.value = null
+
+        val historyBeforeFailedUser = chatMessagesList.value.let { list ->
+            val last = list.lastOrNull()
+            if (last != null && last.role == "user" && last.text.trim() == pendingError.failedMessage.trim()) {
+                list.dropLast(1)
+            } else {
+                list
+            }
+        }
+
+        activeChatJob = viewModelScope.launch {
+            streamTutorReply(message = pendingError.failedMessage, history = historyBeforeFailedUser)
+        }
+    }
+
+    private suspend fun streamTutorReply(message: String, history: List<ChatMessage>) {
+        _chatLoading.value = true
+        _streamingChatReply.value = ""
+        _statusMessage.value = null
+
+        val accumulatedReply = StringBuilder()
+        try {
+            repository.generateChatResponseStream(message, history)
+                .flowOn(Dispatchers.IO)
+                .collect { chunk ->
+                    if (chunk.isNotEmpty()) {
+                        accumulatedReply.append(chunk)
+                        _streamingChatReply.value = accumulatedReply.toString()
+                    }
+                }
+
+            val finalReply = accumulatedReply.toString().trim()
+            if (finalReply.isBlank()) {
+                throw IllegalStateException("Gemini returned an empty response.")
+            }
+
+            val modelMsg = ChatMessage(
+                role = "model",
+                text = finalReply,
+                timestamp = System.currentTimeMillis(),
+                cloudId = FirestoreSyncRepository.generateCloudId("chat"),
+                ownerUid = _authenticatedUser.value?.uid.orEmpty()
+            )
+            repository.insertRawChatMessage(modelMsg)
+            syncCoordinator?.pushChatMessageAsync(modelMsg)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            val cleanErr = e.message ?: "Unable to reach Gemini right now."
+            _statusMessage.value = "AI Tutor failed to respond: $cleanErr"
+            _chatErrorState.value = ChatErrorState(
+                failedMessage = message,
+                errorMessage = cleanErr
+            )
+        } finally {
+            _streamingChatReply.value = null
+            _chatLoading.value = false
+            activeChatJob = null
+        }
+    }
+
+    fun stopChatGeneration() {
+        val partialReply = _streamingChatReply.value?.trim().orEmpty()
+        activeChatJob?.cancel()
+        activeChatJob = null
+        _streamingChatReply.value = null
+        _chatErrorState.value = null
+        _chatLoading.value = false
+
+        if (partialReply.isNotEmpty()) {
+            viewModelScope.launch {
+                val partialMsg = ChatMessage(
+                    role = "model",
+                    text = partialReply,
+                    timestamp = System.currentTimeMillis(),
+                    cloudId = FirestoreSyncRepository.generateCloudId("chat"),
+                    ownerUid = _authenticatedUser.value?.uid.orEmpty()
+                )
+                repository.insertRawChatMessage(partialMsg)
+                syncCoordinator?.pushChatMessageAsync(partialMsg)
+            }
+        }
+        _statusMessage.value = "Tutor response stopped."
+    }
+
     fun clearAllChatMessages() {
+        activeChatJob?.cancel()
+        activeChatJob = null
+        _streamingChatReply.value = null
+        _chatErrorState.value = null
+        _chatLoading.value = false
         viewModelScope.launch(Dispatchers.IO) {
             val existing = chatMessagesList.value
             val coordinator = syncCoordinator

@@ -493,4 +493,792 @@ class ExampleUnitTest {
         assertFalse("Older remote snapshot must NOT overwrite newer local edit",
             com.example.data.cloud.SyncMergeRules.shouldApplyRemoteNote(syncedNewerLocal, remoteNewer))
     }
+
+    @Test
+    fun testAppUpdateEvaluatorVersionAndUrlValidation() {
+        val validUrl = "https://appdistribution.firebase.dev/i/abc123"
+        val prompt = com.example.update.AppUpdateEvaluator.evaluate(
+            currentVersionCode = 2,
+            latestVersionCode = 3L,
+            rawUpdateUrl = "  $validUrl  "
+        )
+        assertNotNull("Higher remote version with HTTPS URL must trigger update prompt", prompt)
+        assertEquals(3L, prompt!!.latestVersionCode)
+        assertEquals(validUrl, prompt.updateUrl)
+
+        assertNull(
+            "Equal version must not trigger update prompt",
+            com.example.update.AppUpdateEvaluator.evaluate(2, 2L, validUrl)
+        )
+        assertNull(
+            "Lower version must not trigger update prompt",
+            com.example.update.AppUpdateEvaluator.evaluate(3, 2L, validUrl)
+        )
+        assertNull(
+            "Blank update URL must not trigger update prompt",
+            com.example.update.AppUpdateEvaluator.evaluate(2, 3L, "")
+        )
+        assertNull(
+            "Non-HTTPS scheme must be rejected",
+            com.example.update.AppUpdateEvaluator.evaluate(2, 3L, "javascript:alert(1)")
+        )
+    }
+
+    @Test
+    fun testBuiltInGeminiAiClientUsedByDefaultWithoutByokKey() = runBlocking {
+        val fakeAudioJson = """{"originalLanguage":"Amharic","transcription":"ሰላም"}"""
+        val fakeOcrJson = """{"originalLanguage":"Tigrinya","transcription":"ሰላም ነዓኹም"}"""
+        val capturedSystems = mutableListOf<String?>()
+        val capturedMessages = mutableListOf<List<Pair<String, String>>>()
+
+        val fakeBuiltIn = object : com.example.ai.BuiltInGeminiAiClient {
+            override suspend fun transcribeAudio(audioBytes: ByteArray, mimeType: String, prompt: String): String =
+                fakeAudioJson
+
+            override suspend fun performImageOcr(imageBytes: ByteArray, mimeType: String, prompt: String): String =
+                fakeOcrJson
+
+            override suspend fun generateText(
+                systemInstruction: String?,
+                messages: List<Pair<String, String>>,
+                temperature: Float?
+            ): String {
+                capturedSystems.add(systemInstruction)
+                capturedMessages.add(messages)
+                return "Hello / Peace"
+            }
+        }
+
+        val repo = WorkspaceRepository(
+            dao = MockDao(),
+            byokKeyManager = null,
+            builtInAiClient = fakeBuiltIn
+        )
+
+        val tempAudio = java.io.File.createTempFile("unit_test_audio", ".wav")
+        val tempImage = java.io.File.createTempFile("unit_test_ocr", ".jpg")
+        try {
+            tempAudio.writeBytes(byteArrayOf(1, 2, 3, 4))
+            tempImage.writeBytes(byteArrayOf(5, 6, 7, 8))
+
+            val audioResult = repo.transcribeAndDetectAudio(tempAudio, "Amharic")
+            assertNull(audioResult.error)
+            assertEquals("Amharic", audioResult.originalLanguage)
+            assertEquals("ሰላም", audioResult.transcription)
+
+            val ocrResult = repo.performOcrOnImage(tempImage, "Tigrinya")
+            assertNull(ocrResult.error)
+            assertEquals("Tigrinya", ocrResult.originalLanguage)
+            assertEquals("ሰላም ነዓኹም", ocrResult.transcription)
+
+            val translated = repo.translateEthiopianText("ሰላም", "Amharic", "English")
+            assertEquals("Hello / Peace", translated)
+
+            val study = repo.analyzeStudyText("ሰላም", "Amharic")
+            assertEquals("Hello / Peace", study)
+
+            val history = listOf(
+                ChatMessage(id = 1, role = "user", text = "Previous question", timestamp = 100L),
+                ChatMessage(id = 2, role = "model", text = "Previous answer", timestamp = 200L)
+            )
+            val chatReply = repo.generateChatResponse("What does ሰላም mean?", history)
+            assertEquals("Hello / Peace", chatReply)
+            assertEquals(3, capturedMessages.size)
+            assertEquals(3, capturedMessages.last().size)
+            assertEquals("user", capturedMessages.last()[0].first)
+            assertEquals("model", capturedMessages.last()[1].first)
+            assertEquals("What does ሰላም mean?", capturedMessages.last()[2].second)
+        } finally {
+            tempAudio.delete()
+            tempImage.delete()
+        }
+    }
+
+    @Test
+    fun testBuiltInGeminiAiPropagatesCancellationException() = runBlocking {
+        val cancellingAi = object : com.example.ai.BuiltInGeminiAiClient {
+            override suspend fun transcribeAudio(audioBytes: ByteArray, mimeType: String, prompt: String): String {
+                throw kotlinx.coroutines.CancellationException("cancelled")
+            }
+
+            override suspend fun performImageOcr(imageBytes: ByteArray, mimeType: String, prompt: String): String {
+                throw kotlinx.coroutines.CancellationException("cancelled")
+            }
+
+            override suspend fun generateText(
+                systemInstruction: String?,
+                messages: List<Pair<String, String>>,
+                temperature: Float?
+            ): String {
+                throw kotlinx.coroutines.CancellationException("cancelled")
+            }
+        }
+
+        val repo = WorkspaceRepository(dao = MockDao(), byokKeyManager = null, builtInAiClient = cancellingAi)
+        var cancelled = false
+        try {
+            repo.translateEthiopianText("ሰላም", "Amharic", "English")
+        } catch (_: kotlinx.coroutines.CancellationException) {
+            cancelled = true
+        }
+        assertTrue("CancellationException must propagate instead of being wrapped", cancelled)
+    }
+
+    @Test
+    fun testTranslationUsesEnglishSystemPromptAndChatStreamsChunksCleanly() = runBlocking {
+        var capturedTranslationSystem: String? = null
+        var capturedTranslationTemp: Float? = null
+        var capturedStreamSystem: String? = null
+        var capturedStreamMessages: List<Pair<String, String>> = emptyList()
+
+        val streamingFakeAi = object : com.example.ai.BuiltInGeminiAiClient {
+            override suspend fun transcribeAudio(audioBytes: ByteArray, mimeType: String, prompt: String): String =
+                """{"originalLanguage":"Amharic","transcription":"ሰላም"}"""
+
+            override suspend fun performImageOcr(imageBytes: ByteArray, mimeType: String, prompt: String): String =
+                """{"originalLanguage":"Amharic","transcription":"ሰላም"}"""
+
+            override suspend fun generateText(
+                systemInstruction: String?,
+                messages: List<Pair<String, String>>,
+                temperature: Float?
+            ): String {
+                capturedTranslationSystem = systemInstruction
+                capturedTranslationTemp = temperature
+                return "Peace be with you."
+            }
+
+            override fun generateTextStream(
+                systemInstruction: String?,
+                messages: List<Pair<String, String>>,
+                temperature: Float?
+            ): kotlinx.coroutines.flow.Flow<String> = kotlinx.coroutines.flow.flow {
+                capturedStreamSystem = systemInstruction
+                capturedStreamMessages = messages
+                emit("ሰላም ")
+                emit("*means* ")
+                emit("peace.")
+            }
+        }
+
+        val repo = WorkspaceRepository(
+            dao = MockDao(),
+            byokKeyManager = null,
+            builtInAiClient = streamingFakeAi
+        )
+
+        val translation = repo.translateEthiopianText("ሰላም ይሁን", "Amharic", "English")
+        assertEquals("Peace be with you.", translation)
+        assertNotNull("English translation must supply a dedicated systemInstruction", capturedTranslationSystem)
+        assertTrue(capturedTranslationSystem!!.contains("clean, natural modern English"))
+        assertEquals(0.15f, capturedTranslationTemp ?: -1f, 0.001f)
+
+        val chunks = mutableListOf<String>()
+        repo.generateChatResponseStream("What does ሰላም mean?", emptyList()).collect { chunk ->
+            chunks.add(chunk)
+        }
+        assertEquals(listOf("ሰላም ", "means ", "peace."), chunks)
+        assertNotNull("Chat stream must include tutor systemInstruction", capturedStreamSystem)
+        assertEquals(1, capturedStreamMessages.size)
+        assertEquals("user", capturedStreamMessages.first().first)
+    }
+
+    @Test
+    fun testIsTransientHighDemandErrorDetection() {
+        assertTrue(
+            com.example.ai.isTransientHighDemandError(
+                RuntimeException("This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.")
+            )
+        )
+        assertTrue(
+            com.example.ai.isTransientHighDemandError(
+                IllegalStateException("Wrapper", RuntimeException("HTTP 503 Service Unavailable"))
+            )
+        )
+        assertTrue(com.example.ai.isTransientHighDemandError(RuntimeException("RESOURCE_EXHAUSTED")))
+        assertTrue(com.example.ai.isTransientHighDemandError(RuntimeException("429 Too Many Requests")))
+        assertTrue(com.example.ai.isTransientHighDemandError(RuntimeException("Request timed out")))
+
+        assertFalse(com.example.ai.isTransientHighDemandError(RuntimeException("Permission denied")))
+        assertFalse(com.example.ai.isTransientHighDemandError(RuntimeException("HTTP 403 App Check token invalid")))
+        assertFalse(com.example.ai.isTransientHighDemandError(RuntimeException("HTTP 400 Invalid thinking level")))
+        assertFalse(
+            com.example.ai.isTransientHighDemandError(
+                kotlinx.coroutines.CancellationException("cancelled")
+            )
+        )
+    }
+
+    @Test
+    fun testRunWithHighDemandFallbackRetriesThenFallsBackToFlashLite() = runBlocking {
+        val primary = com.example.ai.FirebaseAiService.DEFAULT_MODEL
+        val fallback = com.example.ai.FirebaseAiService.FALLBACK_MODEL
+        assertEquals("gemini-4-hydrogen", primary)
+        assertEquals("gemini-3.5-flash-lite", fallback)
+
+        // 1. Succeeds on primary retry without touching fallback
+        val retryModels = mutableListOf<String>()
+        val retryResult = com.example.ai.runWithHighDemandFallback(
+            primaryModel = primary,
+            fallbackModel = fallback,
+            retryDelayMs = 0L
+        ) { model ->
+            retryModels.add(model)
+            if (retryModels.size == 1) {
+                throw IllegalStateException("This model is currently experiencing high demand.")
+            }
+            "Recovered on $model"
+        }
+        assertEquals("Recovered on $primary", retryResult)
+        assertEquals(listOf(primary, primary), retryModels)
+
+        // 2. Falls back to gemini-3.5-flash-lite after primary retry also sees high demand
+        val fallbackModels = mutableListOf<String>()
+        val fallbackResult = com.example.ai.runWithHighDemandFallback(
+            primaryModel = primary,
+            fallbackModel = fallback,
+            retryDelayMs = 0L
+        ) { model ->
+            fallbackModels.add(model)
+            if (model == primary) {
+                throw IllegalStateException("503 temporarily unavailable - high demand")
+            }
+            "Served by $model"
+        }
+        assertEquals("Served by $fallback", fallbackResult)
+        assertEquals(listOf(primary, primary, fallback), fallbackModels)
+
+        // 3. Primary timeout immediately fails over to gemini-3.5-flash-lite
+        val timeoutModels = mutableListOf<String>()
+        val timeoutResult = com.example.ai.runWithHighDemandFallback(
+            primaryModel = primary,
+            fallbackModel = fallback,
+            retryDelayMs = 0L,
+            primaryTimeoutMs = 50L,
+            fallbackTimeoutMs = 1_000L
+        ) { model ->
+            timeoutModels.add(model)
+            if (model == primary) {
+                kotlinx.coroutines.delay(500L)
+            }
+            "Fast reply from $model"
+        }
+        assertEquals("Fast reply from $fallback", timeoutResult)
+        assertEquals(listOf(primary, fallback), timeoutModels)
+
+        // 4. Non-transient errors fail immediately without retry or fallback
+        val nonRetryModels = mutableListOf<String>()
+        var nonRetryCaught = false
+        try {
+            com.example.ai.runWithHighDemandFallback(
+                primaryModel = primary,
+                fallbackModel = fallback,
+                retryDelayMs = 0L
+            ) { model ->
+                nonRetryModels.add(model)
+                throw IllegalArgumentException("Bad prompt format")
+            }
+        } catch (_: IllegalArgumentException) {
+            nonRetryCaught = true
+        }
+        assertTrue(nonRetryCaught)
+        assertEquals(listOf(primary), nonRetryModels)
+
+        // 5. CancellationException propagates immediately
+        val cancelModels = mutableListOf<String>()
+        var cancelCaught = false
+        try {
+            com.example.ai.runWithHighDemandFallback(
+                primaryModel = primary,
+                fallbackModel = fallback,
+                retryDelayMs = 0L
+            ) { model ->
+                cancelModels.add(model)
+                throw kotlinx.coroutines.CancellationException("stop")
+            }
+        } catch (_: kotlinx.coroutines.CancellationException) {
+            cancelCaught = true
+        }
+        assertTrue(cancelCaught)
+        assertEquals(listOf(primary), cancelModels)
+    }
+
+    @Test
+    fun testRunStreamWithHighDemandFallbackGuardsPartialStreams() = runBlocking {
+        val primary = com.example.ai.FirebaseAiService.DEFAULT_MODEL
+        val fallback = com.example.ai.FirebaseAiService.FALLBACK_MODEL
+
+        // 1. Pre-stream high demand falls back cleanly to gemini-3.5-flash-lite
+        val attemptedModels = mutableListOf<String>()
+        val collected = mutableListOf<String>()
+        com.example.ai.runStreamWithHighDemandFallback(
+            primaryModel = primary,
+            fallbackModel = fallback,
+            retryDelayMs = 0L
+        ) { model ->
+            flow {
+                attemptedModels.add(model)
+                if (model == primary) {
+                    throw IllegalStateException("This model is currently experiencing high demand.")
+                }
+                emit("Selam ")
+                emit("friend")
+            }
+        }.collect { collected.add(it) }
+
+        assertEquals(listOf(primary, primary, fallback), attemptedModels)
+        assertEquals(listOf("Selam ", "friend"), collected)
+
+        // 2. Pre-stream timeout fails over immediately to gemini-3.5-flash-lite
+        val timeoutModels = mutableListOf<String>()
+        val timeoutChunks = mutableListOf<String>()
+        com.example.ai.runStreamWithHighDemandFallback(
+            primaryModel = primary,
+            fallbackModel = fallback,
+            retryDelayMs = 0L,
+            primaryTimeoutMs = 50L,
+            fallbackTimeoutMs = 1_000L
+        ) { model ->
+            flow {
+                timeoutModels.add(model)
+                if (model == primary) {
+                    kotlinx.coroutines.delay(500L)
+                }
+                emit("Fallback chunk")
+            }
+        }.collect { timeoutChunks.add(it) }
+
+        assertEquals(listOf(primary, fallback), timeoutModels)
+        assertEquals(listOf("Fallback chunk"), timeoutChunks)
+
+        // 3. Post-chunk failure must NOT retry or concatenate a second model response
+        val partialAttempted = mutableListOf<String>()
+        val partialCollected = mutableListOf<String>()
+        var partialErrorCaught = false
+        try {
+            com.example.ai.runStreamWithHighDemandFallback(
+                primaryModel = primary,
+                fallbackModel = fallback,
+                retryDelayMs = 0L
+            ) { model ->
+                flow {
+                    partialAttempted.add(model)
+                    emit("Partial ")
+                    throw IllegalStateException("high demand mid-stream")
+                }
+            }.collect { partialCollected.add(it) }
+        } catch (_: IllegalStateException) {
+            partialErrorCaught = true
+        }
+        assertTrue(partialErrorCaught)
+        assertEquals(listOf(primary), partialAttempted)
+        assertEquals(listOf("Partial "), partialCollected)
+    }
+
+    @Test
+    fun testAudioChunkerSplitsLongWavAndRepositoryStitchesTranscripts() = runBlocking {
+        // Create a valid 4-second PCM WAV at 16kHz mono (byteRate = 32000 B/s, total PCM = 128000 bytes)
+        val sampleRate = 16000
+        val byteRate = 32000
+        val dataSize = 128000
+        val wavFile = java.io.File.createTempFile("long_test_voice", ".wav")
+        val chunkDir = java.io.File(wavFile.parentFile, "wav_chunk_test_${System.currentTimeMillis()}").apply { mkdirs() }
+        try {
+            val header = java.nio.ByteBuffer.allocate(44).order(java.nio.ByteOrder.LITTLE_ENDIAN).apply {
+                put("RIFF".toByteArray(Charsets.US_ASCII))
+                putInt(dataSize + 36)
+                put("WAVE".toByteArray(Charsets.US_ASCII))
+                put("fmt ".toByteArray(Charsets.US_ASCII))
+                putInt(16)
+                putShort(1)
+                putShort(1)
+                putInt(sampleRate)
+                putInt(byteRate)
+                putShort(2)
+                putShort(16)
+                put("data".toByteArray(Charsets.US_ASCII))
+                putInt(dataSize)
+            }.array()
+            wavFile.outputStream().use { out ->
+                out.write(header)
+                out.write(ByteArray(dataSize) { (it % 127).toByte() })
+            }
+
+            // Force split at 50KB per chunk -> 3 WAV chunks
+            val chunks = com.example.utils.AudioChunker.splitWavFileIfNeeded(
+                sourceFile = wavFile,
+                outDir = chunkDir,
+                maxBytesPerChunk = 50_000L,
+                maxDurationSeconds = 10
+            )
+            assertEquals(3, chunks.size)
+            assertTrue(chunks.all { it.isTemporary && it.file.exists() && it.file.length() > 44L })
+            assertEquals(1, chunks[0].partIndex)
+            assertEquals(3, chunks[0].totalParts)
+            chunks.forEach { it.file.delete() }
+
+            // Also verify repository single-path transcription still works cleanly on standard WAV
+            var callCount = 0
+            val fakeBuiltIn = object : com.example.ai.BuiltInGeminiAiClient {
+                override suspend fun transcribeAudio(audioBytes: ByteArray, mimeType: String, prompt: String): String {
+                    callCount++
+                    assertEquals("audio/wav", mimeType)
+                    return """{"originalLanguage":"Amharic","transcription":"ክፍል $callCount"}"""
+                }
+                override suspend fun performImageOcr(imageBytes: ByteArray, mimeType: String, prompt: String): String = ""
+                override suspend fun generateText(
+                    systemInstruction: String?,
+                    messages: List<Pair<String, String>>,
+                    temperature: Float?
+                ): String = ""
+            }
+            val repo = WorkspaceRepository(dao = MockDao(), byokKeyManager = null, builtInAiClient = fakeBuiltIn)
+            val result = repo.transcribeAndDetectAudio(wavFile, "Amharic")
+            assertNull(result.error)
+            assertEquals("Amharic", result.originalLanguage)
+            assertEquals("ክፍል 1", result.transcription)
+
+            // Also verify end-to-end chunking + stitching + temp file cleanup for >10MB WAV via splitIfNeeded
+            val bigDataSize = 10_800_000 // ~10.8 MB > CHUNK_THRESHOLD_BYTES (10 MB) -> 2 chunks
+            val bigWavFile = java.io.File(chunkDir, "big_voice.wav")
+            val bigHeader = java.nio.ByteBuffer.allocate(44).order(java.nio.ByteOrder.LITTLE_ENDIAN).apply {
+                put("RIFF".toByteArray(Charsets.US_ASCII))
+                putInt(bigDataSize + 36)
+                put("WAVE".toByteArray(Charsets.US_ASCII))
+                put("fmt ".toByteArray(Charsets.US_ASCII))
+                putInt(16)
+                putShort(1)
+                putShort(1)
+                putInt(sampleRate)
+                putInt(byteRate)
+                putShort(2)
+                putShort(16)
+                put("data".toByteArray(Charsets.US_ASCII))
+                putInt(bigDataSize)
+            }.array()
+            bigWavFile.outputStream().use { out ->
+                out.write(bigHeader)
+                val block = ByteArray(64 * 1024)
+                var remaining = bigDataSize
+                while (remaining > 0) {
+                    val toWrite = minOf(block.size, remaining)
+                    out.write(block, 0, toWrite)
+                    remaining -= toWrite
+                }
+            }
+
+            callCount = 0
+            val progressMessages = mutableListOf<String>()
+            val bigResult = repo.transcribeAndDetectAudio(bigWavFile, "Amharic") { msg ->
+                progressMessages.add(msg)
+            }
+            assertNull(bigResult.error)
+            assertEquals(2, callCount)
+            assertEquals(listOf("Transcribing part 1 of 2...", "Transcribing part 2 of 2..."), progressMessages)
+            assertEquals("ክፍል 1\n\nክፍል 2", bigResult.transcription)
+            val leftoverTempChunks = chunkDir.listFiles()?.filter { it.name.startsWith("chunk_") }.orEmpty()
+            assertTrue("Temporary audio chunk files must be cleaned up after transcription", leftoverTempChunks.isEmpty())
+        } finally {
+            wavFile.delete()
+            chunkDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testChatHistorySkipsLegacyErrorBubbles() = runBlocking {
+        var sentMessages: List<Pair<String, String>> = emptyList()
+        val fakeAi = object : com.example.ai.BuiltInGeminiAiClient {
+            override suspend fun transcribeAudio(audioBytes: ByteArray, mimeType: String, prompt: String): String = ""
+            override suspend fun performImageOcr(imageBytes: ByteArray, mimeType: String, prompt: String): String = ""
+            override suspend fun generateText(
+                systemInstruction: String?,
+                messages: List<Pair<String, String>>,
+                temperature: Float?
+            ): String {
+                sentMessages = messages
+                return "Here is the explanation."
+            }
+        }
+        val repo = WorkspaceRepository(dao = MockDao(), byokKeyManager = null, builtInAiClient = fakeAi)
+        val history = listOf(
+            ChatMessage(id = 1, role = "user", text = "hi", timestamp = 100L),
+            ChatMessage(
+                id = 2,
+                role = "model",
+                text = "Sorry, I had trouble generating a reply. Connection Error: This model is currently experiencing high demand.",
+                timestamp = 200L
+            ),
+            ChatMessage(id = 3, role = "model", text = "Selam means hello!", timestamp = 300L)
+        )
+        repo.generateChatResponse("What next?", history)
+        assertEquals(
+            listOf(
+                "user" to "hi",
+                "model" to "Selam means hello!",
+                "user" to "What next?"
+            ),
+            sentMessages
+        )
+    }
+
+    @Test
+    fun testFirebaseAiFallbackTriesBackupModelWhenPrimaryAndFallbackReturn503() = runBlocking {
+        val primary = com.example.ai.FirebaseAiService.DEFAULT_MODEL
+        val fallback = com.example.ai.FirebaseAiService.FALLBACK_MODEL
+        val backup = com.example.ai.FirebaseAiService.BACKUP_MODEL
+        assertEquals("gemini-3.8-flash", backup)
+
+        val attempted = mutableListOf<String>()
+        val result = com.example.ai.runWithHighDemandFallback(
+            primaryModel = primary,
+            fallbackModel = fallback,
+            retryDelayMs = 0L,
+            tertiaryModel = backup
+        ) { model ->
+            attempted.add(model)
+            if (model == primary || model == fallback) {
+                throw IllegalStateException("HTTP 503 Service Unavailable")
+            }
+            "Transcribed via $model"
+        }
+
+        assertEquals("Transcribed via $backup", result)
+        assertEquals(
+            listOf(primary, primary, fallback, fallback, backup),
+            attempted
+        )
+    }
+
+    @Test
+    fun testByokProviderAdapterRetries503AndFallsBackAcrossGeminiModels() = runBlocking {
+        val attemptedModels = mutableListOf<String>()
+        val fakeGeminiService = object : com.example.data.api.GeminiApiService {
+            override suspend fun generateContent(
+                model: String,
+                apiKey: String,
+                request: com.example.data.api.GeminiRequest
+            ): com.example.data.api.GeminiResponse {
+                attemptedModels.add(model)
+                if (model == "gemini-3.5-flash" || model == com.example.ai.FirebaseAiService.DEFAULT_MODEL) {
+                    val errResp = retrofit2.Response.error<com.example.data.api.GeminiResponse>(
+                        503,
+                        okhttp3.ResponseBody.create(null, """{"error":{"code":503}}""")
+                    )
+                    throw retrofit2.HttpException(errResp)
+                }
+                return com.example.data.api.GeminiResponse(
+                    candidates = listOf(
+                        com.example.data.api.Candidate(
+                            content = com.example.data.api.Content(
+                                role = "model",
+                                parts = listOf(
+                                    com.example.data.api.Part(
+                                        text = """{"originalLanguage":"Amharic","transcription":"ሰላም"}"""
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            }
+
+            override suspend fun validateModelAndKey(
+                model: String,
+                apiKey: String
+            ): retrofit2.Response<okhttp3.ResponseBody> {
+                return retrofit2.Response.success(okhttp3.ResponseBody.create(null, "{}"))
+            }
+        }
+
+        val adapter = com.example.data.api.ByokProviderAdapter(
+            geminiService = fakeGeminiService,
+            retryDelayMs = 0L
+        )
+        val config = com.example.utils.DecryptedByokConfig(
+            id = "k1",
+            provider = com.example.utils.ByokProvider.GEMINI,
+            nickname = "Test Gemini",
+            modelId = "gemini-3.5-flash",
+            apiKey = "AIzaTestSecret1234"
+        )
+
+        val jsonOut = adapter.transcribeAudio(
+            config = config,
+            audioBytes = byteArrayOf(1, 2, 3, 4),
+            mimeType = "audio/mp4",
+            prompt = "Transcribe"
+        )
+        assertTrue(jsonOut.contains("ሰላም"))
+        assertEquals(
+            listOf(
+                "gemini-3.5-flash",
+                "gemini-3.5-flash",
+                com.example.ai.FirebaseAiService.DEFAULT_MODEL,
+                com.example.ai.FirebaseAiService.DEFAULT_MODEL,
+                com.example.ai.FirebaseAiService.FALLBACK_MODEL
+            ),
+            attemptedModels
+        )
+
+        // HTTP 401 must fail immediately without retry or model fallback
+        val authAttempted = mutableListOf<String>()
+        val authFailingService = object : com.example.data.api.GeminiApiService {
+            override suspend fun generateContent(
+                model: String,
+                apiKey: String,
+                request: com.example.data.api.GeminiRequest
+            ): com.example.data.api.GeminiResponse {
+                authAttempted.add(model)
+                val errResp = retrofit2.Response.error<com.example.data.api.GeminiResponse>(
+                    401,
+                    okhttp3.ResponseBody.create(null, """{"error":{"code":401}}""")
+                )
+                throw retrofit2.HttpException(errResp)
+            }
+
+            override suspend fun validateModelAndKey(
+                model: String,
+                apiKey: String
+            ): retrofit2.Response<okhttp3.ResponseBody> =
+                retrofit2.Response.success(okhttp3.ResponseBody.create(null, "{}"))
+        }
+        val authAdapter = com.example.data.api.ByokProviderAdapter(
+            geminiService = authFailingService,
+            retryDelayMs = 0L
+        )
+        var authError: IllegalStateException? = null
+        try {
+            authAdapter.transcribeAudio(config, byteArrayOf(1, 2, 3), "audio/mp4", "Transcribe")
+        } catch (e: IllegalStateException) {
+            authError = e
+        }
+        assertNotNull(authError)
+        assertFalse(authError is com.example.data.api.TransientByokException)
+        assertTrue(authError!!.message!!.contains("401"))
+        assertEquals(listOf("gemini-3.5-flash"), authAttempted)
+    }
+
+    @Test
+    fun testRepositoryAudioFallsBackToBuiltInAiWhenByokHitsHttp503() = runBlocking {
+        val activeConfigSource = object : com.example.utils.ByokConfigSource {
+            override fun getActiveDecryptedConfig(): com.example.utils.DecryptedByokConfig =
+                com.example.utils.DecryptedByokConfig(
+                    id = "byok_1",
+                    provider = com.example.utils.ByokProvider.GEMINI,
+                    nickname = "User Gemini Key",
+                    modelId = "gemini-3.5-flash",
+                    apiKey = "AIzaByokSecretKey9999"
+                )
+        }
+
+        var throwAuthInsteadOf503 = false
+        val failingByokClient = object : com.example.data.api.ByokNetworkClient {
+            override suspend fun validateKey(
+                provider: com.example.utils.ByokProvider,
+                apiKey: String,
+                modelId: String
+            ): com.example.data.api.KeyValidationResult = com.example.data.api.KeyValidationResult.Valid
+
+            override suspend fun generateText(
+                config: com.example.utils.DecryptedByokConfig,
+                systemInstruction: String?,
+                messages: List<Pair<String, String>>
+            ): String = "ok"
+
+            override suspend fun performImageOcr(
+                config: com.example.utils.DecryptedByokConfig,
+                base64Image: String,
+                mimeType: String,
+                prompt: String
+            ): String = "{}"
+
+            override suspend fun transcribeAudio(
+                config: com.example.utils.DecryptedByokConfig,
+                audioBytes: ByteArray,
+                mimeType: String,
+                prompt: String
+            ): String {
+                if (throwAuthInsteadOf503) {
+                    throw IllegalStateException("Google Gemini authentication failed (HTTP 401). Verify your API key.")
+                }
+                throw com.example.data.api.TransientByokException(
+                    "Google Gemini is temporarily busy or unavailable (HTTP 503).",
+                    httpCode = 503
+                )
+            }
+        }
+
+        var builtInAudioCalls = 0
+        val fakeBuiltIn = object : com.example.ai.BuiltInGeminiAiClient {
+            override suspend fun transcribeAudio(audioBytes: ByteArray, mimeType: String, prompt: String): String {
+                builtInAudioCalls++
+                return """{"originalLanguage":"Amharic","transcription":"እንኳን ደህና መጡ"}"""
+            }
+
+            override suspend fun performImageOcr(imageBytes: ByteArray, mimeType: String, prompt: String): String = ""
+
+            override suspend fun generateText(
+                systemInstruction: String?,
+                messages: List<Pair<String, String>>,
+                temperature: Float?
+            ): String = ""
+        }
+
+        val repo = WorkspaceRepository(
+            dao = MockDao(),
+            byokKeyManager = activeConfigSource,
+            providerAdapter = failingByokClient,
+            builtInAiClient = fakeBuiltIn
+        )
+
+        val tempAudio = java.io.File.createTempFile("byok_503_fallback", ".m4a")
+        try {
+            tempAudio.writeBytes(byteArrayOf(10, 20, 30, 40))
+
+            // 1. Transient 503 on BYOK fails over seamlessly to built-in Firebase AI
+            val result = repo.transcribeAndDetectAudio(tempAudio, "Amharic")
+            assertNull("Expected built-in AI failover to succeed, got error: ${result.error}", result.error)
+            assertEquals("Amharic", result.originalLanguage)
+            assertEquals("እንኳን ደህና መጡ", result.transcription)
+            assertEquals(1, builtInAudioCalls)
+
+            // 2. HTTP 401 auth failure must NOT fail over to built-in AI
+            throwAuthInsteadOf503 = true
+            val authResult = repo.transcribeAndDetectAudio(tempAudio, "Amharic")
+            assertNotNull(authResult.error)
+            assertTrue(authResult.error!!.contains("401"))
+            assertEquals("Built-in AI must not mask 401 auth errors", 1, builtInAudioCalls)
+        } finally {
+            tempAudio.delete()
+        }
+    }
+
+    @Test
+    fun testAudioRecorderWaveformNormalizationAndSlidingWindow() {
+        val minAmp = com.example.utils.AudioRecorder.MIN_BAR_AMPLITUDE
+        val maxBars = com.example.utils.AudioRecorder.WAVEFORM_BAR_COUNT
+
+        assertEquals(36, maxBars)
+        assertEquals(minAmp, com.example.utils.AudioRecorder.normalizeAmplitude(0), 0.0001f)
+        assertEquals(minAmp, com.example.utils.AudioRecorder.normalizeAmplitude(-500), 0.0001f)
+        assertEquals(1.0f, com.example.utils.AudioRecorder.normalizeAmplitude(18_000), 0.0001f)
+        assertEquals(1.0f, com.example.utils.AudioRecorder.normalizeAmplitude(32_767), 0.0001f)
+
+        val midSample = com.example.utils.AudioRecorder.normalizeAmplitude(4_500)
+        assertTrue("Mid-level speech amplitude must exceed floor and stay <= 1f", midSample > minAmp && midSample < 1.0f)
+
+        // Appending into an empty history pads up to maxBars with floor bars and places sample at the end
+        val firstWindow = com.example.utils.AudioRecorder.appendWaveformSample(emptyList(), 0.75f)
+        assertEquals(maxBars, firstWindow.size)
+        assertEquals(minAmp, firstWindow.first(), 0.0001f)
+        assertEquals(0.75f, firstWindow.last(), 0.0001f)
+
+        // Appending past capacity shifts out oldest sample and keeps exact maxBars length
+        val fullHistory = (1..maxBars).map { it.toFloat() / maxBars.toFloat() }
+        val shifted = com.example.utils.AudioRecorder.appendWaveformSample(fullHistory, 0.92f)
+        assertEquals(maxBars, shifted.size)
+        assertEquals(fullHistory[1], shifted.first(), 0.0001f)
+        assertEquals(0.92f, shifted.last(), 0.0001f)
+    }
 }
+

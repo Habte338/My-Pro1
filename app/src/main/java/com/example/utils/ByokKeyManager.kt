@@ -64,13 +64,17 @@ data class DecryptedByokConfig(
     val apiKey: String
 )
 
+interface ByokConfigSource {
+    fun getActiveDecryptedConfig(): DecryptedByokConfig?
+}
+
 /**
  * Stores user-provided API keys ("Bring Your Own Key") encrypted at rest via Android KeyStore
  * AES-256-GCM ([KeystoreCryptoManager]) in private preferences excluded from Android backup.
  *
  * Plaintext keys are never written to disk and never exposed back to the UI after saving.
  */
-class ByokKeyManager(context: Context) {
+class ByokKeyManager(context: Context) : ByokConfigSource {
 
     companion object {
         private const val PREFS_NAME = "byok_secure_prefs"
@@ -220,7 +224,7 @@ class ByokKeyManager(context: Context) {
      * Decrypts only the active key on demand for outbound header authentication.
      */
     @Synchronized
-    fun getActiveDecryptedConfig(): DecryptedByokConfig? {
+    override fun getActiveDecryptedConfig(): DecryptedByokConfig? {
         val array = readRawJsonArray()
         var targetObj: JSONObject? = null
         for (i in 0 until array.length()) {

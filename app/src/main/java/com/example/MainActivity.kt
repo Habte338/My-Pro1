@@ -48,6 +48,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -55,6 +58,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -66,6 +71,9 @@ import androidx.core.content.ContextCompat
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.zIndex
+import com.example.ai.configureAppCheck
 import com.example.auth.AuthScreen
 import com.example.auth.AuthenticatedUser
 import com.example.auth.authStateFlow
@@ -77,6 +85,8 @@ import com.example.data.db.ChatMessage
 import com.example.data.db.TranscriptionSession
 import com.example.ui.WorkspaceViewModel
 import com.example.ui.theme.MyApplicationTheme
+import com.example.update.AppUpdateChecker
+import com.example.update.UpdatePromptState
 import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.auth
@@ -112,6 +122,7 @@ fun copyTextToClipboard(
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        configureAppCheck(this, intent)
         enableEdgeToEdge()
         setContent {
             val context = LocalContext.current
@@ -141,49 +152,176 @@ fun AppContent(
     attemptSilentSignInOnLaunch: Boolean = true,
     onCustomSignInClick: (() -> Unit)? = null,
     injectedViewModel: WorkspaceViewModel? = null,
-    onCustomSignOut: ((WorkspaceViewModel) -> Unit)? = null
+    onCustomSignOut: ((WorkspaceViewModel) -> Unit)? = null,
+    initialUpdatePrompt: UpdatePromptState? = null,
+    onCheckAppUpdate: (suspend () -> UpdatePromptState?)? = null,
+    onOpenUpdateUrl: ((String) -> Unit)? = null
 ) {
     val authUser by authUserFlow.collectAsStateWithLifecycle(initialValue = initialAuthUser)
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
 
-    if (authUser == null) {
-        MyApplicationTheme(darkTheme = false) {
-            AuthScreen(
-                attemptSilentSignInOnLaunch = attemptSilentSignInOnLaunch,
-                onCustomSignInClick = onCustomSignInClick
-            )
-        }
-    } else {
-        val currentUser = authUser!!
-        key(currentUser.uid) {
-            val vm: WorkspaceViewModel = injectedViewModel ?: viewModel(key = currentUser.uid)
-            val isDark by vm.isDarkMode.collectAsStateWithLifecycle()
+    var updatePrompt by remember { mutableStateOf(initialUpdatePrompt) }
+    var updateDismissed by remember { mutableStateOf(false) }
+    var activeDarkTheme by remember { mutableStateOf(false) }
 
-            LaunchedEffect(currentUser.uid) {
-                if (FirebaseApp.getApps(context).isNotEmpty()) {
-                    vm.bindAuthenticatedSession(
-                        user = currentUser,
-                        syncRepo = FirestoreSyncRepository(context.applicationContext)
+    LaunchedEffect(Unit) {
+        if (updatePrompt == null) {
+            val result = try {
+                if (onCheckAppUpdate != null) {
+                    onCheckAppUpdate()
+                } else {
+                    AppUpdateChecker(context.applicationContext).checkForUpdate()
+                }
+            } catch (_: Exception) {
+                null
+            }
+            if (result != null) {
+                updatePrompt = result
+            }
+        }
+    }
+
+    val openUpdateLink: (String) -> Unit = { rawUrl ->
+        if (onOpenUpdateUrl != null) {
+            onOpenUpdateUrl(rawUrl)
+        } else {
+            try {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(rawUrl)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+            } catch (_: Exception) {
+                Toast.makeText(context, "Could not open update link.", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        if (authUser == null) {
+            LaunchedEffect(Unit) { activeDarkTheme = false }
+            MyApplicationTheme(darkTheme = false) {
+                AuthScreen(
+                    attemptSilentSignInOnLaunch = attemptSilentSignInOnLaunch,
+                    onCustomSignInClick = onCustomSignInClick
+                )
+            }
+        } else {
+            val currentUser = authUser!!
+            key(currentUser.uid) {
+                val vm: WorkspaceViewModel = injectedViewModel ?: viewModel(key = currentUser.uid)
+                val isDark by vm.isDarkMode.collectAsStateWithLifecycle()
+                LaunchedEffect(isDark) { activeDarkTheme = isDark }
+
+                LaunchedEffect(currentUser.uid) {
+                    if (FirebaseApp.getApps(context).isNotEmpty()) {
+                        vm.bindAuthenticatedSession(
+                            user = currentUser,
+                            syncRepo = FirestoreSyncRepository(context.applicationContext)
+                        )
+                    }
+                }
+
+                MyApplicationTheme(darkTheme = isDark) {
+                    MainAppScreen(
+                        viewModel = vm,
+                        onSignOut = {
+                            if (onCustomSignOut != null) {
+                                onCustomSignOut(vm)
+                            } else {
+                                signOutWithCleanup(
+                                    credentialManager = credentialManager,
+                                    scope = scope,
+                                    beforeFirebaseSignOut = { vm.unbindAuthenticatedSession() }
+                                )
+                            }
+                        }
                     )
                 }
             }
+        }
 
-            MyApplicationTheme(darkTheme = isDark) {
-                MainAppScreen(
-                    viewModel = vm,
-                    onSignOut = {
-                        if (onCustomSignOut != null) {
-                            onCustomSignOut(vm)
-                        } else {
-                            signOutWithCleanup(
-                                credentialManager = credentialManager,
-                                scope = scope,
-                                beforeFirebaseSignOut = { vm.unbindAuthenticatedSession() }
-                            )
-                        }
-                    }
+        val activePrompt = updatePrompt
+        AnimatedVisibility(
+            visible = activePrompt != null && !updateDismissed,
+            enter = slideInVertically { -it } + fadeIn(),
+            exit = slideOutVertically { -it } + fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .zIndex(10f)
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                .padding(horizontal = 16.dp, vertical = 10.dp)
+        ) {
+            if (activePrompt != null) {
+                MyApplicationTheme(darkTheme = activeDarkTheme) {
+                    UpdateAvailableBanner(
+                        prompt = activePrompt,
+                        onUpdateClick = { openUpdateLink(activePrompt.updateUrl) },
+                        onDismiss = { updateDismissed = true }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun UpdateAvailableBanner(
+    prompt: UpdatePromptState,
+    onUpdateClick: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    ElevatedCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .widthIn(max = 560.dp)
+            .testTag("app_update_banner"),
+        shape = RoundedCornerShape(18.dp),
+        elevation = CardDefaults.elevatedCardElevation(defaultElevation = 8.dp),
+        colors = CardDefaults.elevatedCardColors(
+            containerColor = MaterialTheme.colorScheme.primaryContainer,
+            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+        )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = stringResource(R.string.update_available_title),
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp
+                )
+                Text(
+                    text = stringResource(R.string.update_available_message, prompt.latestVersionCode.toInt()),
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                )
+            }
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("app_update_dismiss_button")
+            ) {
+                Text(stringResource(R.string.update_dismiss_button), fontSize = 12.sp)
+            }
+            Button(
+                onClick = onUpdateClick,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("app_update_button"),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text(
+                    text = stringResource(R.string.update_action_button),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold
                 )
             }
         }
@@ -215,6 +353,8 @@ fun MainAppScreen(
     val transcriptionLoading by viewModel.transcriptionLoading.collectAsStateWithLifecycle()
     val translationLoading by viewModel.translationLoading.collectAsStateWithLifecycle()
     val chatLoading by viewModel.chatLoading.collectAsStateWithLifecycle()
+    val streamingChatReply by viewModel.streamingChatReply.collectAsStateWithLifecycle()
+    val chatErrorState by viewModel.chatErrorState.collectAsStateWithLifecycle()
 
     val activeTranscription by viewModel.activeTranscriptionText.collectAsStateWithLifecycle()
     val activeTranslation by viewModel.activeTranslationText.collectAsStateWithLifecycle()
@@ -542,11 +682,15 @@ fun MainAppScreen(
                     }
 
                     ActiveWorkspace.TUTOR_BOT -> {
-                        TutorChatWorkspace(
+                        com.example.ui.ChatScreen(
                             viewModel = viewModel,
                             chatMessages = chatMessages,
                             chatInput = chatInput,
-                            chatLoading = chatLoading
+                            chatLoading = chatLoading,
+                            streamingReply = streamingChatReply,
+                            chatError = chatErrorState,
+                            onStopGeneration = { viewModel.stopChatGeneration() },
+                            onRetryChat = { viewModel.retryLastChatMessage() }
                         )
                     }
 
@@ -592,6 +736,7 @@ fun TranscribeWorkspace(
     onSelectTab: (ActiveWorkspace) -> Unit
 ) {
     val durationState by viewModel.recordingDuration.collectAsStateWithLifecycle()
+    val recordingAmplitudes by viewModel.recordingAmplitudes.collectAsStateWithLifecycle()
     val activeAudioPath by viewModel.activeAudioFilePath.collectAsStateWithLifecycle()
     val activeAudioName by viewModel.activeAudioFileName.collectAsStateWithLifecycle()
     val activeAudioDisplayName by viewModel.activeAudioDisplayName.collectAsStateWithLifecycle()
@@ -771,6 +916,17 @@ fun TranscribeWorkspace(
                                     fontSize = 24.sp,
                                     color = Color.White
                                 )
+                            }
+                        }
+
+                        AnimatedVisibility(
+                            visible = isRecording,
+                            enter = expandVertically(animationSpec = tween(220)) + fadeIn(animationSpec = tween(220)),
+                            exit = shrinkVertically(animationSpec = tween(180)) + fadeOut(animationSpec = tween(180))
+                        ) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                LiveAudioWaveform(amplitudes = recordingAmplitudes)
                             }
                         }
 
@@ -1547,252 +1703,84 @@ fun TranscribeWorkspace(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun TutorChatWorkspace(
-    viewModel: WorkspaceViewModel,
-    chatMessages: List<ChatMessage>,
-    chatInput: String,
-    chatLoading: Boolean
+fun LiveAudioWaveform(
+    amplitudes: List<Float>,
+    modifier: Modifier = Modifier
 ) {
-    val coroutineScope = rememberCoroutineScope()
+    val barCount = com.example.utils.AudioRecorder.WAVEFORM_BAR_COUNT
+    val minAmp = com.example.utils.AudioRecorder.MIN_BAR_AMPLITUDE
+    val bars = remember(amplitudes) {
+        if (amplitudes.size >= barCount) {
+            amplitudes.takeLast(barCount)
+        } else {
+            List(barCount - amplitudes.size) { minAmp } + amplitudes
+        }
+    }
+    val activeColor = MaterialTheme.colorScheme.error
+    val quietColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.72f)
+    val waveformDescription = stringResource(R.string.recording_waveform_content_description)
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        Card(
-            shape = RoundedCornerShape(20.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("recording_waveform_indicator")
+            .semantics { contentDescription = waveformDescription },
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.28f))
+    ) {
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .border(
-                    BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.08f)),
-                    RoundedCornerShape(20.dp)
-                ),
-            elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(
-                modifier = Modifier.padding(14.dp),
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text("👩‍🏫", fontSize = 28.sp)
-                Spacer(modifier = Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "የአማርኛ ረዳት (Amharic Tutor)",
-                        color = MaterialTheme.colorScheme.onSurface,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = "Your persistent AI study tutor powered by Gemini.",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontSize = 11.sp
-                    )
-                }
-                IconButton(onClick = { viewModel.clearAllChatMessages() }) {
-                    Text("🗑️", fontSize = 18.sp)
-                }
-            }
-        }
-
-        Spacer(modifier = Modifier.height(10.dp))
-
-        // Chat Bubble list in clean high-contrast container
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(24.dp))
-                .border(
-                    BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.08f)),
-                    RoundedCornerShape(24.dp)
-                )
-                .padding(12.dp)
-        ) {
-            if (chatMessages.isEmpty()) {
-                Column(
+                Box(
                     modifier = Modifier
-                        .fillMaxSize()
-                        .padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Text("✨ Ask Amharic study questions!", color = MaterialTheme.colorScheme.primary, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                    Text(
-                        text = "Your queries and chat history are saved automatically so you can study your answers later.",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        fontSize = 12.sp,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.padding(vertical = 8.dp)
-                    )
-
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    Text("Tap a sample study topic to begin:", color = MaterialTheme.colorScheme.onSurface, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    val context = LocalContext.current
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        OutlinedButton(
-                            onClick = { viewModel.seedStudyQA("Quiz me on basic Amharic Greetings!") },
-                            modifier = Modifier.padding(horizontal = 4.dp),
-                            shape = RoundedCornerShape(16.dp),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.primary)
-                        ) {
-                            Text("📝 Greetings Quiz", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                        }
-
-                        OutlinedButton(
-                            onClick = { viewModel.seedStudyQA("Explain how Amharic noun pluralization works.") },
-                            modifier = Modifier.padding(horizontal = 4.dp),
-                            shape = RoundedCornerShape(16.dp),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.primary)
-                        ) {
-                            Text("📚 Noun Grammar", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                        }
-
-                        OutlinedButton(
-                            onClick = { viewModel.seedStudyQA("Provide 5 Amharic phrases useful for travelers with transcriptions.") },
-                            modifier = Modifier.padding(horizontal = 4.dp),
-                            shape = RoundedCornerShape(16.dp),
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.primary)
-                        ) {
-                            Text("✈️ Travel Phrases", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                    }
-                }
-            } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    reverseLayout = false,
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    items(chatMessages) { msg ->
-                        ChatBubbleItem(msg)
-                    }
-
-                    if (chatLoading) {
-                        item {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(8.dp),
-                                horizontalArrangement = Arrangement.Start
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(16.dp))
-                                        .padding(12.dp)
-                                ) {
-                                    CircularProgressIndicator(modifier = Modifier.size(18.dp), color = MaterialTheme.colorScheme.primary)
-                                }
-                            }
-                        }
-                    }
-                }
+                        .size(8.dp)
+                        .background(MaterialTheme.colorScheme.error, CircleShape)
+                )
+                Text(
+                    text = stringResource(R.string.recording_mic_active_label),
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
-        }
 
-        Spacer(modifier = Modifier.height(12.dp))
-
-        // Message input bar (With modern rounded pill styled outline)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 12.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            OutlinedTextField(
-                value = chatInput,
-                onValueChange = { viewModel.updateChatInput(it) },
-                placeholder = { Text("Ask about vocabulary, grammar...", color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f), fontSize = 14.sp) },
+            Canvas(
                 modifier = Modifier
-                    .weight(1f)
-                    .testTag("chat_input"),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedTextColor = MaterialTheme.colorScheme.onSurface,
-                    unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
-                    focusedContainerColor = MaterialTheme.colorScheme.surface,
-                    unfocusedContainerColor = MaterialTheme.colorScheme.surface,
-                    focusedBorderColor = MaterialTheme.colorScheme.primary,
-                    unfocusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
-                ),
-                shape = RoundedCornerShape(24.dp),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                keyboardActions = KeyboardActions(onSend = { viewModel.sendChatMessage() })
-            )
-
-            Spacer(modifier = Modifier.width(8.dp))
-
-            Button(
-                onClick = { viewModel.sendChatMessage() },
-                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
-                modifier = Modifier
-                    .size(50.dp)
-                    .testTag("chat_send_button"),
-                shape = CircleShape,
-                contentPadding = PaddingValues(0.dp)
+                    .fillMaxWidth()
+                    .height(40.dp)
             ) {
-                Text("🚀", fontSize = 18.sp)
+                val count = bars.size.coerceAtLeast(1)
+                val slotWidth = size.width / count
+                val barWidth = (slotWidth * 0.56f).coerceIn(2.dp.toPx(), 6.dp.toPx())
+                val cornerRadiusPx = barWidth / 2f
+                val maxBarHeight = size.height
+                val minBarHeight = (maxBarHeight * minAmp).coerceAtLeast(3.dp.toPx())
+
+                bars.forEachIndexed { index, rawSample ->
+                    val normalized = rawSample.coerceIn(minAmp, 1f)
+                    val barHeight = (maxBarHeight * normalized).coerceAtLeast(minBarHeight)
+                    val x = index * slotWidth + (slotWidth - barWidth) / 2f
+                    val y = (size.height - barHeight) / 2f
+                    val barColor = if (normalized > 0.22f) activeColor else quietColor
+
+                    drawRoundRect(
+                        color = barColor,
+                        topLeft = Offset(x, y),
+                        size = Size(barWidth, barHeight),
+                        cornerRadius = CornerRadius(cornerRadiusPx, cornerRadiusPx)
+                    )
+                }
             }
         }
     }
 }
 
-@Composable
-fun ChatBubbleItem(message: ChatMessage) {
-    val isUser = message.role == "user"
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 4.dp),
-        horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start
-    ) {
-        Box(
-            modifier = Modifier
-                .widthIn(max = 280.dp)
-                .background(
-                    if (isUser) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
-                    shape = RoundedCornerShape(
-                        topStart = 16.dp,
-                        topEnd = 16.dp,
-                        bottomStart = if (isUser) 16.dp else 2.dp,
-                        bottomEnd = if (isUser) 2.dp else 16.dp
-                    )
-                )
-                .border(
-                    BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.05f)),
-                    shape = RoundedCornerShape(
-                        topStart = 16.dp,
-                        topEnd = 16.dp,
-                        bottomStart = if (isUser) 16.dp else 2.dp,
-                        bottomEnd = if (isUser) 2.dp else 16.dp
-                    )
-                )
-                .padding(14.dp)
-        ) {
-            Column {
-                Text(
-                    text = if (isUser) "You / ተማሪ" else "Tutor / የአማርኛ ረዳት",
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 11.sp,
-                    color = if (isUser) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f) else MaterialTheme.colorScheme.primary
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = message.text,
-                    color = if (isUser) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
-                    fontSize = 14.sp,
-                    lineHeight = 18.sp
-                )
-            }
-        }
-    }
-}

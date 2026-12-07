@@ -7,11 +7,49 @@ import android.os.Build
 import java.io.File
 
 class AudioRecorder(private val context: Context) {
+    companion object {
+        const val WAVEFORM_BAR_COUNT = 36
+        const val MIN_BAR_AMPLITUDE = 0.08f
+        private const val SPEECH_CEILING_AMPLITUDE = 18_000f
+
+        fun normalizeAmplitude(rawAmplitude: Int): Float {
+            if (rawAmplitude <= 0) return MIN_BAR_AMPLITUDE
+            val linear = (rawAmplitude.toFloat() / SPEECH_CEILING_AMPLITUDE).coerceIn(0f, 1f)
+            val perceptual = kotlin.math.sqrt(linear)
+            return (MIN_BAR_AMPLITUDE + perceptual * (1f - MIN_BAR_AMPLITUDE)).coerceIn(MIN_BAR_AMPLITUDE, 1f)
+        }
+
+        fun appendWaveformSample(
+            history: List<Float>,
+            sample: Float,
+            maxBars: Int = WAVEFORM_BAR_COUNT
+        ): List<Float> {
+            if (maxBars <= 0) return emptyList()
+            val clamped = sample.coerceIn(MIN_BAR_AMPLITUDE, 1f)
+            val padded = if (history.size < maxBars) {
+                List(maxBars - history.size) { MIN_BAR_AMPLITUDE } + history
+            } else {
+                history.takeLast(maxBars)
+            }
+            return (padded.drop(1) + clamped).takeLast(maxBars)
+        }
+    }
+
     private var mediaRecorder: MediaRecorder? = null
     private var currentOutputFile: File? = null
     private var isRecording = false
 
     fun isRecording(): Boolean = isRecording
+
+    fun sampleNormalizedAmplitude(): Float {
+        if (!isRecording) return 0f
+        val raw = try {
+            mediaRecorder?.maxAmplitude ?: 0
+        } catch (_: Exception) {
+            0
+        }
+        return normalizeAmplitude(raw)
+    }
 
     fun getVoiceRecordingsDir(): File {
         return File(context.filesDir, "voice_recordings").apply {

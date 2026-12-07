@@ -234,20 +234,20 @@ fun SettingsWorkspaceScreen(
                 }
                 Spacer(modifier = Modifier.height(12.dp))
 
-                // Item 1: User-Provided BYOK API Authentication
+                // Item 1: Built-in Firebase AI Logic + Optional User BYOK Override
                 SecurityStatusRow(
-                    label = "API Authentication (BYOK)",
+                    label = "AI Authentication",
                     status = if (activeByokKey != null) {
                         "Active: ${activeByokKey.provider.displayName} (${activeByokKey.maskedKey})"
                     } else {
-                        "No User API Key Configured"
+                        "Built-in Gemini AI Active (Firebase AI Logic)"
                     },
                     detail = if (activeByokKey != null) {
-                        "Encrypted via KeyStore AES-256-GCM • Sent via request header only (no key in APK)"
+                        "Custom BYOK override • Encrypted via KeyStore AES-256-GCM • Sent via request header only"
                     } else {
-                        "Zero bundled APK key — add your own key below to enable cloud AI features"
+                        "No API key required • Protected by Firebase App Check • Optional BYOK override below"
                     },
-                    isSecure = activeByokKey != null
+                    isSecure = true
                 )
 
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outline.copy(alpha = 0.08f))
@@ -298,7 +298,7 @@ fun SettingsWorkspaceScreen(
 
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Keys are encrypted on-device with Android KeyStore AES-256-GCM (excluded from cloud backup), and never bundled in the APK. Note: Direct client-to-provider HTTPS is used (no backend proxy server).",
+                    text = "Built-in Gemini AI works out of the box via Firebase AI Logic (no key required). Optionally add a custom BYOK key below to override the provider or model—encrypted on-device with Android KeyStore AES-256-GCM and never bundled in the APK.",
                     fontSize = 11.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     lineHeight = 16.sp

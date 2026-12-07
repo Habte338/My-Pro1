@@ -1,3 +1,11 @@
 <resources>
     <string name="app_name">Amharic Study Workspace</string>
+    <string name="update_available_title">Update Available</string>
+    <string name="update_available_message">Build %1$d is ready in Firebase App Tester.</string>
+    <string name="update_action_button">Update</string>
+    <string name="update_dismiss_button">Later</string>
+    <string name="recording_mic_active_label">Mic active • Capturing audio</string>
+    <string name="recording_waveform_content_description">Live microphone audio waveform indicator</string>
+    <string name="chat_copy_message_description">Copy message</string>
+    <string name="chat_copied_badge">Copied</string>
 </resources>
