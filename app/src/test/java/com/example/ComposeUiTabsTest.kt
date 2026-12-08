@@ -59,7 +59,7 @@ class ComposeUiTabsTest {
         composeTestRule.onNodeWithTag("nav_tab_ocr").assertExists()
         composeTestRule.onNodeWithTag("nav_tab_review").assertExists()
         composeTestRule.onNodeWithTag("nav_tab_settings").assertExists()
-        composeTestRule.onNodeWithText("አቢሲኒያ Study").assertExists()
+        composeTestRule.onNodeWithText("Abyssinia Study").assertExists()
 
         // Interaction 1: Tap "Preload Demo" -> keeps voice file on device and does NOT auto-translate
         composeTestRule.onNodeWithText("💾 Preload Demo").performScrollTo().assertExists().performClick()
@@ -988,5 +988,176 @@ class ComposeUiTabsTest {
         val toastText = org.robolectric.shadows.ShadowToast.getTextOfLatestToast() ?: ""
         assertTrue("Copy confirmation toast should appear", toastText.contains("Copied", ignoreCase = true))
     }
+
+    // 12. SHARE-TO-TRANSCRIBE: Intent extraction (ACTION_SEND / ACTION_SEND_MULTIPLE), Auth banner & auto-transcribe handoff
+    @Test
+    fun testShareIntentExtractionAuthBannerAndAutoTranscribeSingleAndBatch() {
+        // 1. Verify ACTION_SEND & ACTION_SEND_MULTIPLE extraction and replay-prevention consumption
+        val f1 = java.io.File(app.cacheDir, "wa_ptt_1.opus").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+        val f2 = java.io.File(app.cacheDir, "tg_voice_2.oga").apply { writeBytes(byteArrayOf(5, 6, 7, 8)) }
+        val uri1 = android.net.Uri.fromFile(f1)
+        val uri2 = android.net.Uri.fromFile(f2)
+
+        val singleIntent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+            type = "audio/ogg"
+            putExtra(android.content.Intent.EXTRA_STREAM, uri1)
+        }
+        val extractedSingle = com.example.utils.SharedAudioInbox.consumeShareActionFromIntent(singleIntent)
+        assertEquals(listOf(uri1), extractedSingle)
+        assertTrue(
+            "Consuming share intent must clear action/extras to prevent replay on rotation",
+            com.example.utils.SharedAudioInbox.extractSharedAudioUris(singleIntent).isEmpty()
+        )
+
+        val multiIntent = android.content.Intent(android.content.Intent.ACTION_SEND_MULTIPLE).apply {
+            type = "audio/*"
+            putParcelableArrayListExtra(android.content.Intent.EXTRA_STREAM, arrayListOf(uri1, uri2))
+        }
+        val extractedMulti = com.example.utils.SharedAudioInbox.consumeShareActionFromIntent(multiIntent)
+        assertEquals(listOf(uri1, uri2), extractedMulti)
+        assertTrue(com.example.utils.SharedAudioInbox.extractSharedAudioUris(multiIntent).isEmpty())
+
+        // 2. Signed-out share stages batch, displays AuthScreen notice, then hands off to Voice tab & auto-transcribes on sign-in
+        viewModel.setOfflineMode(true)
+        val stagedSingle = kotlinx.coroutines.runBlocking {
+            com.example.utils.SharedAudioInbox.stageSharedUris(app, listOf(uri1))
+        }
+        assertNotNull(stagedSingle)
+        assertEquals(1, stagedSingle!!.items.size)
+        assertEquals("opus", stagedSingle.items.first().extension)
+        assertEquals("audio/ogg", stagedSingle.items.first().mimeType)
+
+        val authFlow = kotlinx.coroutines.flow.MutableStateFlow<com.example.auth.AuthenticatedUser?>(null)
+        val pendingState = androidx.compose.runtime.mutableStateOf<com.example.utils.PendingSharedAudioBatch?>(stagedSingle)
+
+        composeTestRule.setContent {
+            AppContent(
+                authUserFlow = authFlow,
+                initialAuthUser = null,
+                attemptSilentSignInOnLaunch = false,
+                injectedViewModel = viewModel,
+                pendingSharedAudio = pendingState.value,
+                onConsumePendingSharedAudio = { pendingState.value = null },
+                onCustomSignInClick = {
+                    authFlow.value = com.example.auth.AuthenticatedUser(
+                        uid = "uid_share_tester",
+                        email = "share@example.com",
+                        displayName = "Share Tester"
+                    )
+                }
+            )
+        }
+
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("auth_pending_share_banner").performScrollTo().assertExists()
+        composeTestRule.onNodeWithText("1 shared voice note is ready to transcribe right after sign-in.").assertExists()
+
+        // Sign in -> AppContent consumes pending share, opens Voice tab, saves clip to Library, and auto-transcribes!
+        composeTestRule.onNodeWithTag("google_sign_in_button").performScrollTo().performClick()
+        composeTestRule.waitUntil(timeoutMillis = 5_000) {
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            Thread.sleep(25)
+            pendingState.value == null &&
+                viewModel.activeTranscriptionText.value.isNotBlank() &&
+                viewModel.voiceRecordingsList.value.any { it.name == "wa_ptt_1" }
+        }
+        assertTrue(viewModel.activeTranscriptionText.value.isNotBlank())
+        assertEquals("Single shared voice note must not auto-translate", "", viewModel.activeTranslationText.value)
+
+        // 3. While already signed in on another tab (Tutor AI), sharing 2 voice notes jumps to Voice tab and auto-transcribes batch!
+        composeTestRule.onNodeWithTag("nav_tab_tutor").performClick()
+        composeTestRule.waitForIdle()
+
+        val stagedBatch = kotlinx.coroutines.runBlocking {
+            com.example.utils.SharedAudioInbox.stageSharedUris(app, listOf(uri1, uri2))
+        }
+        assertNotNull(stagedBatch)
+        assertEquals(2, stagedBatch!!.items.size)
+
+        composeTestRule.runOnUiThread {
+            pendingState.value = stagedBatch
+        }
+
+        composeTestRule.waitUntil(timeoutMillis = 5_000) {
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            Thread.sleep(25)
+            pendingState.value == null &&
+                !viewModel.isBatchProcessing.value &&
+                viewModel.activeTranscriptionText.value.contains("Voice File 1") &&
+                viewModel.activeTranscriptionText.value.contains("Voice File 2")
+        }
+        composeTestRule.onNodeWithTag("voice_transcription_text_field").performScrollTo().assertExists()
+        assertEquals("Batch shared voice notes must not auto-translate", "", viewModel.activeTranslationText.value)
+
+        f1.delete()
+        f2.delete()
+    }
+
+    // 13. KEYBOARD BOTTOM BAR HIDING + ABYSSINIA STUDY BRANDING & DEVELOPED BY HTG ATTRIBUTION
+    @Test
+    fun testKeyboardHidesBottomNavBarAndBrandingAcrossAuthHeaderAndSettings() {
+        val showMainWorkspace = androidx.compose.runtime.mutableStateOf(false)
+        val keyboardOpenState = androidx.compose.runtime.mutableStateOf(false)
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                if (!showMainWorkspace.value) {
+                    com.example.auth.AuthScreen(
+                        attemptSilentSignInOnLaunch = false
+                    )
+                } else {
+                    MainAppScreen(
+                        viewModel = viewModel,
+                        isKeyboardOpenOverride = keyboardOpenState.value
+                    )
+                }
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("auth_app_icon").assertExists()
+        composeTestRule.onNodeWithTag("auth_app_title").assertTextEquals("Abyssinia Study")
+        composeTestRule.onNodeWithTag("auth_developed_by_htg").assertExists()
+        composeTestRule.onNodeWithText("Developed by HTG").assertExists()
+
+        // Switch to MainAppScreen with reactive keyboard state
+        composeTestRule.runOnUiThread {
+            showMainWorkspace.value = true
+        }
+        composeTestRule.waitForIdle()
+
+        // Verify header icon, Abyssinia Study title, Developed by HTG, and bottom bar when keyboard is closed
+        composeTestRule.onNodeWithTag("header_app_icon").assertExists()
+        composeTestRule.onNodeWithTag("header_app_name").assertTextEquals("Abyssinia Study")
+        composeTestRule.onNodeWithTag("header_developed_by_htg").assertTextEquals("Developed by HTG")
+        composeTestRule.onNodeWithTag("main_bottom_navigation_bar").assertExists()
+
+        // Navigate to Tutor AI tab and open soft keyboard -> bottom bar hides cleanly so input sits flush
+        composeTestRule.onNodeWithTag("nav_tab_tutor").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("chat_input").assertExists()
+
+        composeTestRule.runOnUiThread {
+            keyboardOpenState.value = true
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("main_bottom_navigation_bar").assertDoesNotExist()
+        composeTestRule.onNodeWithTag("chat_input").assertExists()
+        composeTestRule.onNodeWithTag("chat_send_button").assertExists()
+
+        // Close soft keyboard -> bottom bar reappears cleanly
+        composeTestRule.runOnUiThread {
+            keyboardOpenState.value = false
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("main_bottom_navigation_bar").assertExists()
+
+        // Navigate to Settings tab -> About card shows Abyssinia Study + Developed by HTG
+        composeTestRule.onNodeWithTag("nav_tab_settings").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("settings_about_card").performScrollTo().assertExists()
+        composeTestRule.onNodeWithTag("settings_app_name").assertTextEquals("Abyssinia Study")
+        composeTestRule.onNodeWithTag("settings_developed_by_htg").assertTextEquals("Developed by HTG")
+    }
 }
+
 

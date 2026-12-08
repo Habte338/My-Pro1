@@ -1280,5 +1280,86 @@ class ExampleUnitTest {
         assertEquals(fullHistory[1], shifted.first(), 0.0001f)
         assertEquals(0.92f, shifted.last(), 0.0001f)
     }
+
+    @Test
+    fun testSharedAudioInboxResolvesWhatsAppAndTelegramFormatsAndRepositoryMime() = runBlocking {
+        // WhatsApp PTT .opus and Telegram .oga/.ogg format & MIME resolution
+        assertEquals(
+            "opus",
+            com.example.utils.SharedAudioInbox.resolveAudioExtension(
+                mimeType = "audio/ogg; codecs=opus",
+                displayName = "PTT-20261208-WA0001.opus"
+            )
+        )
+        assertEquals(
+            "oga",
+            com.example.utils.SharedAudioInbox.resolveAudioExtension(
+                mimeType = "audio/ogg",
+                displayName = "audio_2026.oga"
+            )
+        )
+        assertEquals(
+            "ogg",
+            com.example.utils.SharedAudioInbox.resolveAudioExtension(
+                mimeType = "application/ogg",
+                displayName = null
+            )
+        )
+        assertEquals(
+            "m4a",
+            com.example.utils.SharedAudioInbox.resolveAudioExtension(
+                mimeType = "audio/mp4",
+                displayName = "voice_note.m4a"
+            )
+        )
+
+        assertEquals("audio/ogg", com.example.utils.SharedAudioInbox.extensionToGeminiMimeType("opus"))
+        assertEquals("audio/ogg", com.example.utils.SharedAudioInbox.extensionToGeminiMimeType("oga"))
+        assertEquals("audio/ogg", com.example.utils.SharedAudioInbox.extensionToGeminiMimeType("ogg"))
+        assertEquals("audio/m4a", com.example.utils.SharedAudioInbox.extensionToGeminiMimeType("m4a"))
+        assertEquals("audio/3gpp", com.example.utils.SharedAudioInbox.extensionToGeminiMimeType("3gp"))
+
+        assertTrue(com.example.utils.SharedAudioInbox.isSupportedIncomingAudio("application/ogg", "clip.ogg", null))
+        assertTrue(com.example.utils.SharedAudioInbox.isSupportedIncomingAudio("audio/ogg; codecs=opus", "PTT.opus", null))
+        assertTrue(com.example.utils.SharedAudioInbox.isSupportedIncomingAudio("application/octet-stream", "WA001.opus", null))
+        assertFalse(com.example.utils.SharedAudioInbox.isSupportedIncomingAudio("image/jpeg", "photo.jpg", null))
+        assertFalse(com.example.utils.SharedAudioInbox.isSupportedIncomingAudio("text/plain", "note.txt", null))
+
+        assertEquals(
+            "PTT-20261208-WA0001",
+            com.example.utils.SharedAudioInbox.buildCleanDisplayName("PTT-20261208-WA0001.opus", 1)
+        )
+        assertEquals(
+            "Shared Voice Note #2",
+            com.example.utils.SharedAudioInbox.buildCleanDisplayName("", 2)
+        )
+
+        // Verify WorkspaceRepository sends audio/ogg when transcribing a .opus file
+        var capturedMime: String? = null
+        val fakeBuiltIn = object : com.example.ai.BuiltInGeminiAiClient {
+            override suspend fun transcribeAudio(audioBytes: ByteArray, mimeType: String, prompt: String): String {
+                capturedMime = mimeType
+                return """{"originalLanguage":"Amharic","transcription":"ሰላም"}"""
+            }
+            override suspend fun performImageOcr(imageBytes: ByteArray, mimeType: String, prompt: String): String = ""
+            override suspend fun generateText(
+                systemInstruction: String?,
+                messages: List<Pair<String, String>>,
+                temperature: Float?
+            ): String = ""
+        }
+        val repo = WorkspaceRepository(dao = MockDao(), byokKeyManager = null, builtInAiClient = fakeBuiltIn)
+        val opusFile = java.io.File.createTempFile("whatsapp_ptt", ".opus")
+        try {
+            opusFile.writeBytes(byteArrayOf(1, 2, 3, 4))
+            val result = repo.transcribeAndDetectAudio(opusFile, "Amharic")
+            assertNull(result.error)
+            assertEquals("audio/ogg", capturedMime)
+            assertEquals("ሰላም", result.transcription)
+        } finally {
+            opusFile.delete()
+        }
+    }
 }
+
 

@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.util.Log
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -41,9 +42,13 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -219,7 +224,8 @@ fun signOutWithCleanup(
 fun AuthScreen(
     onAuthSuccess: () -> Unit = {},
     attemptSilentSignInOnLaunch: Boolean = true,
-    onCustomSignInClick: (() -> Unit)? = null
+    onCustomSignInClick: (() -> Unit)? = null,
+    pendingSharedAudioCount: Int = 0
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -287,22 +293,38 @@ fun AuthScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    Box(
+                    Image(
+                        painter = painterResource(id = R.drawable.abyssinia_study_icon),
+                        contentDescription = stringResource(R.string.app_icon_content_description),
+                        contentScale = ContentScale.Crop,
                         modifier = Modifier
-                            .size(64.dp)
-                            .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(18.dp)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text("🎙️", fontSize = 30.sp)
-                    }
+                            .size(68.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .testTag("auth_app_icon")
+                    )
 
                     Text(
-                        text = "አቢሲኒያ Study Workspace",
-                        fontSize = 20.sp,
+                        text = stringResource(R.string.app_name),
+                        fontSize = 22.sp,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSurface,
-                        textAlign = TextAlign.Center
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.testTag("auth_app_title")
                     )
+
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.55f),
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier.testTag("auth_developed_by_htg")
+                    ) {
+                        Text(
+                            text = stringResource(R.string.developed_by_htg),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSecondary,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                        )
+                    }
 
                     Text(
                         text = "Sign in with your Google Account to keep your Amharic transcriptions, flashcards, quiz scores, Tutor AI history, and theme preferences synced across reinstalls and devices.",
@@ -311,6 +333,30 @@ fun AuthScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center
                     )
+
+                    if (pendingSharedAudioCount > 0) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("auth_pending_share_banner")
+                        ) {
+                            Text(
+                                text = if (pendingSharedAudioCount == 1) {
+                                    stringResource(R.string.auth_pending_shared_audio_single)
+                                } else {
+                                    stringResource(R.string.auth_pending_shared_audio_multiple, pendingSharedAudioCount)
+                                },
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                            )
+                        }
+                    }
 
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),

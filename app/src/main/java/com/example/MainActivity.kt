@@ -57,7 +57,9 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
@@ -70,6 +72,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.zIndex
@@ -87,11 +90,14 @@ import com.example.ui.WorkspaceViewModel
 import com.example.ui.theme.MyApplicationTheme
 import com.example.update.AppUpdateChecker
 import com.example.update.UpdatePromptState
+import com.example.utils.PendingSharedAudioBatch
+import com.example.utils.SharedAudioInbox
 import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 
@@ -120,9 +126,12 @@ fun copyTextToClipboard(
 }
 
 class MainActivity : ComponentActivity() {
+    private val pendingSharedAudioFlow = MutableStateFlow<PendingSharedAudioBatch?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         configureAppCheck(this, intent)
+        handleIncomingShareIntent(intent)
         enableEdgeToEdge()
         setContent {
             val context = LocalContext.current
@@ -137,10 +146,36 @@ class MainActivity : ComponentActivity() {
             val initialUser = remember(firebaseReady) {
                 if (firebaseReady) Firebase.auth.currentUser?.toAuthenticatedUser() else null
             }
+            val pendingSharedAudio by pendingSharedAudioFlow.collectAsStateWithLifecycle()
             AppContent(
                 authUserFlow = authFlow,
-                initialAuthUser = initialUser
+                initialAuthUser = initialUser,
+                pendingSharedAudio = pendingSharedAudio,
+                onConsumePendingSharedAudio = { pendingSharedAudioFlow.value = null }
             )
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingShareIntent(intent)
+    }
+
+    private fun handleIncomingShareIntent(incomingIntent: Intent?) {
+        val uris = SharedAudioInbox.consumeShareActionFromIntent(incomingIntent)
+        if (uris.isEmpty()) return
+        lifecycleScope.launch {
+            val staged = SharedAudioInbox.stageSharedUris(applicationContext, uris)
+            if (staged != null && staged.items.isNotEmpty()) {
+                pendingSharedAudioFlow.value = staged
+            } else {
+                Toast.makeText(
+                    applicationContext,
+                    getString(R.string.share_audio_unreadable_error),
+                    Toast.LENGTH_LONG
+                ).show()
+            }
         }
     }
 }
@@ -155,7 +190,9 @@ fun AppContent(
     onCustomSignOut: ((WorkspaceViewModel) -> Unit)? = null,
     initialUpdatePrompt: UpdatePromptState? = null,
     onCheckAppUpdate: (suspend () -> UpdatePromptState?)? = null,
-    onOpenUpdateUrl: ((String) -> Unit)? = null
+    onOpenUpdateUrl: ((String) -> Unit)? = null,
+    pendingSharedAudio: PendingSharedAudioBatch? = null,
+    onConsumePendingSharedAudio: () -> Unit = {}
 ) {
     val authUser by authUserFlow.collectAsStateWithLifecycle(initialValue = initialAuthUser)
     val context = LocalContext.current
@@ -204,7 +241,8 @@ fun AppContent(
             MyApplicationTheme(darkTheme = false) {
                 AuthScreen(
                     attemptSilentSignInOnLaunch = attemptSilentSignInOnLaunch,
-                    onCustomSignInClick = onCustomSignInClick
+                    onCustomSignInClick = onCustomSignInClick,
+                    pendingSharedAudioCount = pendingSharedAudio?.items?.size ?: 0
                 )
             }
         } else {
@@ -226,6 +264,8 @@ fun AppContent(
                 MyApplicationTheme(darkTheme = isDark) {
                     MainAppScreen(
                         viewModel = vm,
+                        pendingSharedAudio = pendingSharedAudio,
+                        onConsumePendingSharedAudio = onConsumePendingSharedAudio,
                         onSignOut = {
                             if (onCustomSignOut != null) {
                                 onCustomSignOut(vm)
@@ -337,7 +377,10 @@ enum class ActiveWorkspace {
 @Composable
 fun MainAppScreen(
     viewModel: WorkspaceViewModel,
-    onSignOut: (() -> Unit)? = null
+    pendingSharedAudio: PendingSharedAudioBatch? = null,
+    onConsumePendingSharedAudio: () -> Unit = {},
+    onSignOut: (() -> Unit)? = null,
+    isKeyboardOpenOverride: Boolean? = null
 ) {
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
@@ -363,6 +406,15 @@ fun MainAppScreen(
 
     var activeTab by remember { mutableStateOf(ActiveWorkspace.TRANSCRIBE) }
     var noteTitleInput by remember { mutableStateOf("") }
+
+    LaunchedEffect(pendingSharedAudio?.id) {
+        val sharedBatch = pendingSharedAudio
+        if (sharedBatch != null) {
+            activeTab = ActiveWorkspace.TRANSCRIBE
+            onConsumePendingSharedAudio()
+            viewModel.importSharedBatchAndTranscribe(sharedBatch, context)
+        }
+    }
     
     // Shows status messages in real android toasts when updated
     LaunchedEffect(statusMessage) {
@@ -383,24 +435,43 @@ fun MainAppScreen(
         }
     }
 
+    val density = LocalDensity.current
+    val imeBottomPx = WindowInsets.ime.getBottom(density)
+    val imeBottomDp = with(density) { imeBottomPx.toDp() }
+    val isKeyboardVisible = isKeyboardOpenOverride ?: (imeBottomPx > 0)
+
     Scaffold(
         modifier = Modifier
             .fillMaxSize()
-            .windowInsetsPadding(WindowInsets.safeDrawing),
+            .background(MaterialTheme.colorScheme.background),
         containerColor = MaterialTheme.colorScheme.background,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         bottomBar = {
-            // Highly polished bottom navigation bar styled in modern Material 3
-            NavigationBar(
-                containerColor = MaterialTheme.colorScheme.surface,
-                tonalElevation = 6.dp,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
-                    .height(82.dp)
-                    .border(
-                        BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.08f)),
-                        RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
-                    )
+            AnimatedVisibility(
+                visible = !isKeyboardVisible,
+                enter = fadeIn(animationSpec = tween(160)) + expandVertically(
+                    expandFrom = Alignment.Bottom,
+                    animationSpec = tween(180)
+                ),
+                exit = fadeOut(animationSpec = tween(100)) + shrinkVertically(
+                    shrinkTowards = Alignment.Bottom,
+                    animationSpec = tween(130)
+                )
             ) {
+                // Highly polished bottom navigation bar styled in modern Material 3
+                NavigationBar(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    tonalElevation = 6.dp,
+                    windowInsets = NavigationBarDefaults.windowInsets,
+                    modifier = Modifier
+                        .testTag("main_bottom_navigation_bar")
+                        .clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
+                        .heightIn(min = 76.dp)
+                        .border(
+                            BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.08f)),
+                            RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+                        )
+                ) {
                 // Transcribe (Voice) Tab
                 NavigationBarItem(
                     selected = activeTab == ActiveWorkspace.TRANSCRIBE,
@@ -552,12 +623,16 @@ fun MainAppScreen(
                 )
             }
         }
+    }
     ) { innerPadding ->
+        val contentBottomPadding = maxOf(innerPadding.calculateBottomPadding(), imeBottomDp)
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .background(MaterialTheme.colorScheme.background)
-                .padding(bottom = innerPadding.calculateBottomPadding())
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                .padding(bottom = contentBottomPadding)
+                .testTag("main_workspace_content_column")
         ) {
             // Elegant Ethiopian Tri-Color Top Accent Border (Thin & High-End)
             Row(modifier = Modifier.fillMaxWidth().height(3.dp)) {
@@ -585,14 +660,15 @@ fun MainAppScreen(
                         .padding(horizontal = 16.dp, vertical = 14.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Box(
+                    Image(
+                        painter = painterResource(id = R.drawable.abyssinia_study_icon),
+                        contentDescription = stringResource(R.string.app_icon_content_description),
+                        contentScale = ContentScale.Crop,
                         modifier = Modifier
                             .size(44.dp)
-                            .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(12.dp)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text("🎙️", fontSize = 22.sp)
-                    }
+                            .clip(RoundedCornerShape(12.dp))
+                            .testTag("header_app_icon")
+                    )
 
                     Spacer(modifier = Modifier.width(14.dp))
 
@@ -600,10 +676,13 @@ fun MainAppScreen(
                     val cloudSyncState by viewModel.cloudSyncState.collectAsStateWithLifecycle()
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "አቢሲኒያ Study",
+                            text = stringResource(R.string.app_name),
                             color = MaterialTheme.colorScheme.onSurface,
                             fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("header_app_name")
                         )
                         Text(
                             text = authenticatedUser?.let { user ->
@@ -620,6 +699,15 @@ fun MainAppScreen(
                             fontWeight = FontWeight.Medium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = stringResource(R.string.developed_by_htg),
+                            color = MaterialTheme.colorScheme.primary,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("header_developed_by_htg")
                         )
                     }
 

@@ -1,5 +1,5 @@
 {
-  "name": "Amharic Study Workspace",
+  "name": "Abyssinia Study",
   "description": "Full-stack Amharic audio transcription, translation, and AI chatbot study workspace using Gemini.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]

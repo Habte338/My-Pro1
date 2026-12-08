@@ -3,6 +3,7 @@ package com.example.ui
 import android.app.Application
 import android.content.Context
 import android.net.Uri
+import android.provider.OpenableColumns
 import android.speech.tts.TextToSpeech
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
@@ -32,7 +33,10 @@ import com.example.utils.ByokKeyEntry
 import com.example.utils.ByokKeyManager
 import com.example.utils.ByokProvider
 import com.example.utils.KeystoreCryptoManager
+import com.example.utils.PendingSharedAudioBatch
 import com.example.utils.RuntimeSecurityStatus
+import com.example.utils.SharedAudioInbox
+import com.example.utils.StagedSharedAudio
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -748,15 +752,22 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
             try {
                 queue.forEachIndexed { index, uri ->
                     _batchProgressMessage.value = "Transcribing audio ${index + 1}/${queue.size}..."
-                    val file = copyUriToTempFile(uri, context, "batch_audio_$index.mp4")
+                    val mimeType = context.contentResolver.getType(uri)
+                    val displayName = resolveUriDisplayName(context, uri)
+                    val ext = SharedAudioInbox.resolveAudioExtension(mimeType, displayName, uri.lastPathSegment)
+                    val file = copyUriToTempFile(uri, context, "batch_audio_${index}_${System.currentTimeMillis()}.$ext")
                     if (file != null) {
-                        if (_isOfflineMode.value) {
-                            accumulated.append("--- Voice File ${index + 1} (Offline) ---\nሰላም ፣ ይህ ከመስመር ውጭ የተመዘገበ የድምፅ ቅጂ ግልባጭ ነው ።\n\n")
-                        } else {
-                            val transcriptionResult = withContext(Dispatchers.IO) {
-                                repository.transcribeAudio(file)
+                        try {
+                            if (_isOfflineMode.value) {
+                                accumulated.append("--- Voice File ${index + 1} (Offline) ---\nሰላም ፣ ይህ ከመስመር ውጭ የተመዘገበ የድምፅ ቅጂ ግልባጭ ነው ።\n\n")
+                            } else {
+                                val transcriptionResult = withContext(Dispatchers.IO) {
+                                    repository.transcribeAudio(file)
+                                }
+                                accumulated.append("--- Voice File ${index + 1} ---\n$transcriptionResult\n\n")
                             }
-                            accumulated.append("--- Voice File ${index + 1} ---\n$transcriptionResult\n\n")
+                        } finally {
+                            file.delete()
                         }
                     } else {
                         accumulated.append("--- Voice File ${index + 1} ---\nError: Failed to read audio file.\n\n")
@@ -1078,20 +1089,17 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     fun loadUploadedAudioFile(uri: Uri, context: Context) {
         viewModelScope.launch {
             try {
+                val rawDisplayName = withContext(Dispatchers.IO) {
+                    resolveUriDisplayName(context, uri)
+                }
                 val chosenName = _activeAudioDisplayName.value.trim().ifEmpty {
-                    "Imported Voice #${voiceRecordingsList.value.size + 1}"
+                    rawDisplayName?.substringBeforeLast('.', rawDisplayName)?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: "Imported Voice #${voiceRecordingsList.value.size + 1}"
                 }
                 val savedResult = withContext(Dispatchers.IO) {
                     val contentResolver = context.contentResolver
-                    val mimeType = contentResolver.getType(uri) ?: "audio/mp4"
-                    val extension = when {
-                        mimeType.contains("mpeg") || mimeType.contains("mp3") -> "mp3"
-                        mimeType.contains("wav") -> "wav"
-                        mimeType.contains("m4a") -> "m4a"
-                        mimeType.contains("ogg") -> "ogg"
-                        mimeType.contains("aac") -> "aac"
-                        else -> "mp4"
-                    }
+                    val mimeType = contentResolver.getType(uri)
+                    val extension = SharedAudioInbox.resolveAudioExtension(mimeType, rawDisplayName, uri.lastPathSegment)
                     val now = System.currentTimeMillis()
                     val fileName = "voice_import_$now.$extension"
                     val persistentFile = File(audioRecorder.getVoiceRecordingsDir(), fileName)
@@ -1132,6 +1140,137 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 _statusMessage.value = "Audio Import Error: ${e.message}"
             }
         }
+    }
+
+    fun importSharedAudioAndTranscribe(staged: StagedSharedAudio) {
+        viewModelScope.launch {
+            try {
+                val chosenName = staged.displayName.trim().ifEmpty {
+                    "Shared Voice Note #${voiceRecordingsList.value.size + 1}"
+                }
+                val persistentFile = withContext(Dispatchers.IO) {
+                    if (!staged.file.exists() || staged.file.length() == 0L) {
+                        return@withContext null
+                    }
+                    val now = System.currentTimeMillis()
+                    val destFile = File(audioRecorder.getVoiceRecordingsDir(), "voice_shared_$now.${staged.extension}")
+                    staged.file.inputStream().use { input ->
+                        destFile.outputStream().use { output ->
+                            input.copyTo(output)
+                        }
+                    }
+                    staged.file.delete()
+                    if (destFile.exists() && destFile.length() > 0L) {
+                        val entity = VoiceRecordingEntity(
+                            name = chosenName,
+                            filePath = destFile.absolutePath,
+                            durationSeconds = 0,
+                            sizeBytes = destFile.length(),
+                            createdAt = now,
+                            cloudId = FirestoreSyncRepository.generateCloudId("voice"),
+                            ownerUid = _authenticatedUser.value?.uid.orEmpty(),
+                            updatedAt = now
+                        )
+                        repository.saveVoiceRecording(entity)
+                        syncCoordinator?.pushVoiceMetadata(entity)
+                        destFile
+                    } else {
+                        destFile.delete()
+                        null
+                    }
+                }
+
+                if (persistentFile != null) {
+                    updateActiveAudioState(persistentFile, chosenName)
+                    _recordingDuration.value = 0
+                    _activeTranscriptionText.value = ""
+                    _activeTranslationText.value = ""
+                    _detectedLanguage.value = null
+                    _statusMessage.value = "Transcribing shared voice '$chosenName'..."
+                    triggerTranscription()
+                } else {
+                    _statusMessage.value = "Could not read the shared voice note. Try sharing as an audio file again."
+                }
+            } catch (e: Exception) {
+                _statusMessage.value = "Shared Audio Error: ${e.message}"
+            }
+        }
+    }
+
+    fun importSharedBatchAndTranscribe(batch: PendingSharedAudioBatch, context: Context) {
+        if (batch.items.isEmpty()) {
+            _statusMessage.value = "Could not read the shared voice note. Try sharing as an audio file again."
+            return
+        }
+        if (batch.items.size == 1) {
+            importSharedAudioAndTranscribe(batch.items.first())
+            return
+        }
+        viewModelScope.launch {
+            try {
+                val savedUris = withContext(Dispatchers.IO) {
+                    val uris = mutableListOf<Uri>()
+                    val baseTime = System.currentTimeMillis()
+                    batch.items.forEachIndexed { idx, staged ->
+                        if (staged.file.exists() && staged.file.length() > 0L) {
+                            val now = baseTime + idx
+                            val destFile = File(audioRecorder.getVoiceRecordingsDir(), "voice_shared_${now}_${idx}.${staged.extension}")
+                            staged.file.inputStream().use { input ->
+                                destFile.outputStream().use { output ->
+                                    input.copyTo(output)
+                                }
+                            }
+                            staged.file.delete()
+                            if (destFile.exists() && destFile.length() > 0L) {
+                                val entity = VoiceRecordingEntity(
+                                    name = staged.displayName.ifBlank { "Shared Voice Note #${idx + 1}" },
+                                    filePath = destFile.absolutePath,
+                                    durationSeconds = 0,
+                                    sizeBytes = destFile.length(),
+                                    createdAt = now,
+                                    cloudId = FirestoreSyncRepository.generateCloudId("voice"),
+                                    ownerUid = _authenticatedUser.value?.uid.orEmpty(),
+                                    updatedAt = now
+                                )
+                                repository.saveVoiceRecording(entity)
+                                syncCoordinator?.pushVoiceMetadata(entity)
+                                uris.add(Uri.fromFile(destFile))
+                            }
+                        }
+                    }
+                    uris
+                }
+
+                if (savedUris.isNotEmpty()) {
+                    _audioBatchQueue.value = savedUris
+                    _statusMessage.value = if (batch.failedCount > 0) {
+                        "Transcribing ${savedUris.size} shared voice notes (${batch.failedCount} unreadable skipped)..."
+                    } else {
+                        "Transcribing ${savedUris.size} shared voice notes..."
+                    }
+                    processAudioBatch(context)
+                } else {
+                    _statusMessage.value = "Could not read the shared voice note. Try sharing as an audio file again."
+                }
+            } catch (e: Exception) {
+                _statusMessage.value = "Shared Batch Error: ${e.message}"
+            }
+        }
+    }
+
+    private fun resolveUriDisplayName(context: Context, uri: Uri): String? {
+        return try {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) cursor.getString(idx) else null
+                } else {
+                    null
+                }
+            }
+        } catch (_: Exception) {
+            null
+        } ?: uri.lastPathSegment
     }
 
     fun renameVoiceRecording(recordingId: Int, newName: String) {

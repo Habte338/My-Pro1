@@ -325,14 +325,7 @@ class WorkspaceRepository(
         }
 
         val ext = audioFile.extension.lowercase()
-        val mimeType = when (ext) {
-            "mp3" -> "audio/mp3"
-            "wav" -> "audio/wav"
-            "m4a" -> "audio/m4a"
-            "aac" -> "audio/aac"
-            "ogg" -> "audio/ogg"
-            else -> "audio/mp4"
-        }
+        val mimeType = com.example.utils.SharedAudioInbox.extensionToGeminiMimeType(ext)
 
         if (config == null) {
             return try {

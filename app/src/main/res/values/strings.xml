@@ -1,5 +1,7 @@
 <resources>
-    <string name="app_name">Amharic Study Workspace</string>
+    <string name="app_name">Abyssinia Study</string>
+    <string name="developed_by_htg">Developed by HTG</string>
+    <string name="app_icon_content_description">Abyssinia Study app icon</string>
     <string name="update_available_title">Update Available</string>
     <string name="update_available_message">Build %1$d is ready in Firebase App Tester.</string>
     <string name="update_action_button">Update</string>
@@ -8,4 +10,7 @@
     <string name="recording_waveform_content_description">Live microphone audio waveform indicator</string>
     <string name="chat_copy_message_description">Copy message</string>
     <string name="chat_copied_badge">Copied</string>
+    <string name="auth_pending_shared_audio_single">1 shared voice note is ready to transcribe right after sign-in.</string>
+    <string name="auth_pending_shared_audio_multiple">%1$d shared voice notes are ready to transcribe right after sign-in.</string>
+    <string name="share_audio_unreadable_error">Could not read the shared voice note. Try sharing as an audio file again.</string>
 </resources>
