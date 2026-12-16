@@ -36,6 +36,24 @@ import com.example.utils.KeystoreCryptoManager
 import com.example.utils.PendingSharedAudioBatch
 import com.example.utils.RuntimeSecurityStatus
 import com.example.utils.SharedAudioInbox
+import com.example.audio.GeminiSpeechConfig
+import com.example.audio.LiveStreamStatus
+import com.example.audio.LiveTranscriptionController
+import com.example.audio.LiveTranscriptionUiState
+import com.example.audio.SpeechPronunciationResult
+import com.example.audio.TtsAudioCache
+import com.example.audio.TtsVoicePreset
+import com.example.audio.VoiceCaptureMode
+import com.example.data.PdfScanEvent
+import com.example.ocr.AndroidLocalOcrRunner
+import com.example.ocr.LocalOcrRunner
+import com.example.ocr.OcrEngineMode
+import com.example.ocr.OcrLanguagePack
+import com.example.ocr.OcrLanguagePackManager
+import com.example.ocr.OcrLanguagePackState
+import com.example.ocr.PdfDocumentHelper
+import com.example.ocr.PdfScanMode
+import com.example.ocr.SelectedPdfDocument
 import com.example.utils.StagedSharedAudio
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -71,6 +89,12 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         private val PREF_LOCAL_ENCRYPTION = booleanPreferencesKey("local_encryption")
         private val PREF_SOURCE_LANG = stringPreferencesKey("source_lang")
         private val PREF_TARGET_LANG = stringPreferencesKey("target_lang")
+        private val PREF_OCR_ENGINE = stringPreferencesKey("ocr_engine_mode")
+        private val PREF_VOICE_CAPTURE_MODE = stringPreferencesKey("voice_capture_mode")
+        private val PREF_SPEAKER_LABELS = booleanPreferencesKey("voice_speaker_labels")
+        private val PREF_TTS_VOICE_NAME = stringPreferencesKey("tts_voice_name")
+        private val PREF_GEMINI_TTS_ENABLED = booleanPreferencesKey("gemini_tts_enabled")
+        private val PREF_PDF_SCAN_MODE = stringPreferencesKey("pdf_scan_mode")
 
         suspend fun clearPreferences(context: Context) {
             context.userPrefsDataStore.edit { it.clear() }
@@ -91,8 +115,15 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         ByokKeyManager(application.applicationContext)
     }
 
-    private val repository by lazy {
+    private var customRepository: WorkspaceRepository? = null
+    private val defaultRepository by lazy {
         WorkspaceRepository(db.workspaceDao(), byokKeyManager)
+    }
+    private val repository: WorkspaceRepository
+        get() = customRepository ?: defaultRepository
+
+    internal fun setRepositoryForTesting(repo: WorkspaceRepository) {
+        customRepository = repo
     }
 
     private val audioRecorder by lazy {
@@ -103,8 +134,44 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         AudioPlayerManager()
     }
 
+    private val ttsCache by lazy {
+        TtsAudioCache(File(application.applicationContext.cacheDir, "tts_cache"))
+    }
+
+    private var customOcrPackManager: OcrLanguagePackManager? = null
+    private val defaultOcrPackManager by lazy {
+        OcrLanguagePackManager(application.applicationContext)
+    }
+    private val ocrPackManager: OcrLanguagePackManager
+        get() = customOcrPackManager ?: defaultOcrPackManager
+
+    private var customLocalOcrRunner: LocalOcrRunner? = null
+    private val defaultLocalOcrRunner by lazy {
+        AndroidLocalOcrRunner(application.applicationContext)
+    }
+    private val localOcrRunner: LocalOcrRunner
+        get() = customLocalOcrRunner ?: defaultLocalOcrRunner
+
+    @Volatile private var liveControllerInitialized = false
+    private val liveTranscriptionController by lazy {
+        liveControllerInitialized = true
+        LiveTranscriptionController()
+    }
+    private val packDownloadJobs = mutableMapOf<OcrLanguagePack, Job>()
+    private val liveTranscriptLock = Any()
+
+    internal fun setOcrOfflineProvidersForTesting(
+        packManager: OcrLanguagePackManager,
+        runner: LocalOcrRunner
+    ) {
+        customOcrPackManager = packManager
+        customLocalOcrRunner = runner
+        _ocrLanguagePacks.value = packManager.snapshotStates()
+    }
+
     private var ttsEngine: TextToSpeech? = null
     private var ttsReady = false
+    private var activeTtsJob: Job? = null
 
     // BYOK (Bring Your Own Key) state — never exposes plaintext keys to UI
     val byokKeys: StateFlow<List<ByokKeyEntry>> = byokKeyManager.entries
@@ -240,9 +307,15 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     @Volatile private var localEncryptionTouched = false
     @Volatile private var sourceLangTouched = false
     @Volatile private var targetLangTouched = false
+    @Volatile private var ocrEngineTouched = false
+    @Volatile private var voiceCaptureModeTouched = false
+    @Volatile private var speakerLabelsTouched = false
+    @Volatile private var ttsVoiceTouched = false
+    @Volatile private var geminiTtsEnabledTouched = false
+    @Volatile private var pdfScanModeTouched = false
 
     init {
-        // Restore persisted user preferences (Dark theme, offline mode, encryption, languages)
+        // Restore persisted user preferences (Dark theme, offline mode, encryption, languages, OCR, TTS & PDF modes)
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val prefs = getApplication<Application>().userPrefsDataStore.data.first()
@@ -251,6 +324,15 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 if (!localEncryptionTouched) prefs[PREF_LOCAL_ENCRYPTION]?.let { _isLocalEncryptionActive.value = it }
                 if (!sourceLangTouched) prefs[PREF_SOURCE_LANG]?.let { _selectedSourceLang.value = it }
                 if (!targetLangTouched) prefs[PREF_TARGET_LANG]?.let { _selectedTargetLang.value = it }
+                if (!ocrEngineTouched) prefs[PREF_OCR_ENGINE]?.let { _ocrEngineMode.value = OcrEngineMode.fromStorageKey(it) }
+                if (!voiceCaptureModeTouched) prefs[PREF_VOICE_CAPTURE_MODE]?.let { _voiceCaptureMode.value = VoiceCaptureMode.fromStorageKey(it) }
+                if (!speakerLabelsTouched) prefs[PREF_SPEAKER_LABELS]?.let { _speakerLabelsEnabled.value = it }
+                if (!ttsVoiceTouched) prefs[PREF_TTS_VOICE_NAME]?.let { _ttsVoicePreset.value = TtsVoicePreset.fromVoiceName(it) }
+                if (!geminiTtsEnabledTouched) prefs[PREF_GEMINI_TTS_ENABLED]?.let { _geminiTtsEnabled.value = it }
+                if (!pdfScanModeTouched) prefs[PREF_PDF_SCAN_MODE]?.let { _pdfScanMode.value = PdfScanMode.fromStorageKey(it) }
+            } catch (_: Exception) {}
+            try {
+                refreshOcrLanguagePacksInternal()
             } catch (_: Exception) {}
         }
 
@@ -347,6 +429,57 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
     private val _ocrBreakdownLoading = MutableStateFlow(false)
     val ocrBreakdownLoading: StateFlow<Boolean> = _ocrBreakdownLoading.asStateFlow()
 
+    // Hybrid OCR engine & offline Tesseract pack states
+    private val _ocrEngineMode = MutableStateFlow(OcrEngineMode.AUTOMATIC)
+    val ocrEngineMode: StateFlow<OcrEngineMode> = _ocrEngineMode.asStateFlow()
+
+    private val _ocrLanguagePacks = MutableStateFlow(
+        OcrLanguagePack.entries.map { OcrLanguagePackState(pack = it, isDownloaded = false, sizeBytes = 0L) }
+    )
+    val ocrLanguagePacks: StateFlow<List<OcrLanguagePackState>> = _ocrLanguagePacks.asStateFlow()
+
+    private val _lastOcrEngineUsed = MutableStateFlow<String?>(null)
+    val lastOcrEngineUsed: StateFlow<String?> = _lastOcrEngineUsed.asStateFlow()
+
+    // Voice capture mode (Standard vs Live) & speaker diarization control
+    private val _voiceCaptureMode = MutableStateFlow(VoiceCaptureMode.STANDARD)
+    val voiceCaptureMode: StateFlow<VoiceCaptureMode> = _voiceCaptureMode.asStateFlow()
+
+    private val _speakerLabelsEnabled = MutableStateFlow(false)
+    val speakerLabelsEnabled: StateFlow<Boolean> = _speakerLabelsEnabled.asStateFlow()
+
+    private val _liveTranscriptionState = MutableStateFlow(LiveTranscriptionUiState())
+    val liveTranscriptionState: StateFlow<LiveTranscriptionUiState> = _liveTranscriptionState.asStateFlow()
+
+    // Gemini Natural Speech TTS states
+    private val _ttsVoicePreset = MutableStateFlow(TtsVoicePreset.KORE)
+    val ttsVoicePreset: StateFlow<TtsVoicePreset> = _ttsVoicePreset.asStateFlow()
+
+    private val _geminiTtsEnabled = MutableStateFlow(true)
+    val geminiTtsEnabled: StateFlow<Boolean> = _geminiTtsEnabled.asStateFlow()
+
+    private val _ttsSynthesizing = MutableStateFlow(false)
+    val ttsSynthesizing: StateFlow<Boolean> = _ttsSynthesizing.asStateFlow()
+
+    private val _ttsPlayingKey = MutableStateFlow<String?>(null)
+    val ttsPlayingKey: StateFlow<String?> = _ttsPlayingKey.asStateFlow()
+
+    // Multi-page PDF & Document Study Scanning states
+    private val _selectedPdfDocument = MutableStateFlow<SelectedPdfDocument?>(null)
+    val selectedPdfDocument: StateFlow<SelectedPdfDocument?> = _selectedPdfDocument.asStateFlow()
+
+    private val _pdfScanMode = MutableStateFlow(PdfScanMode.FAST_STUDY_SCAN)
+    val pdfScanMode: StateFlow<PdfScanMode> = _pdfScanMode.asStateFlow()
+
+    private val _pdfPageRangeStart = MutableStateFlow("")
+    val pdfPageRangeStart: StateFlow<String> = _pdfPageRangeStart.asStateFlow()
+
+    private val _pdfPageRangeEnd = MutableStateFlow("")
+    val pdfPageRangeEnd: StateFlow<String> = _pdfPageRangeEnd.asStateFlow()
+
+    private val _pdfInspectLoading = MutableStateFlow(false)
+    val pdfInspectLoading: StateFlow<Boolean> = _pdfInspectLoading.asStateFlow()
+
     private val _chatLoading = MutableStateFlow(false)
     val chatLoading: StateFlow<Boolean> = _chatLoading.asStateFlow()
 
@@ -425,6 +558,12 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         recordTimerJob?.cancel()
         amplitudeSamplerJob?.cancel()
         activeProcessJob?.cancel()
+        activeTtsJob?.cancel()
+        packDownloadJobs.values.forEach { it.cancel() }
+        packDownloadJobs.clear()
+        if (liveControllerInitialized) {
+            liveTranscriptionController.releaseImmediate()
+        }
         audioPlayer.stop()
         try {
             ttsEngine?.stop()
@@ -495,9 +634,146 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun updateOcrEngineMode(mode: OcrEngineMode) {
+        ocrEngineTouched = true
+        _ocrEngineMode.value = mode
+        viewModelScope.launch(Dispatchers.IO) {
+            getApplication<Application>().userPrefsDataStore.edit { it[PREF_OCR_ENGINE] = mode.storageKey }
+        }
+    }
+
+    fun updateVoiceCaptureMode(mode: VoiceCaptureMode) {
+        if (_isRecording.value) return
+        voiceCaptureModeTouched = true
+        _voiceCaptureMode.value = mode
+        if (mode == VoiceCaptureMode.STANDARD) {
+            _liveTranscriptionState.value = LiveTranscriptionUiState()
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            getApplication<Application>().userPrefsDataStore.edit { it[PREF_VOICE_CAPTURE_MODE] = mode.storageKey }
+        }
+    }
+
+    fun setSpeakerLabelsEnabled(enabled: Boolean) {
+        speakerLabelsTouched = true
+        _speakerLabelsEnabled.value = enabled
+        viewModelScope.launch(Dispatchers.IO) {
+            getApplication<Application>().userPrefsDataStore.edit { it[PREF_SPEAKER_LABELS] = enabled }
+        }
+    }
+
+    fun updateTtsVoicePreset(preset: TtsVoicePreset) {
+        ttsVoiceTouched = true
+        _ttsVoicePreset.value = preset
+        viewModelScope.launch(Dispatchers.IO) {
+            getApplication<Application>().userPrefsDataStore.edit { it[PREF_TTS_VOICE_NAME] = preset.voiceName }
+        }
+    }
+
+    fun setGeminiTtsEnabled(enabled: Boolean) {
+        geminiTtsEnabledTouched = true
+        _geminiTtsEnabled.value = enabled
+        if (!enabled) {
+            stopSpeechPronunciation()
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            getApplication<Application>().userPrefsDataStore.edit { it[PREF_GEMINI_TTS_ENABLED] = enabled }
+        }
+    }
+
+    fun updatePdfScanMode(mode: PdfScanMode) {
+        pdfScanModeTouched = true
+        _pdfScanMode.value = mode
+        viewModelScope.launch(Dispatchers.IO) {
+            getApplication<Application>().userPrefsDataStore.edit { it[PREF_PDF_SCAN_MODE] = mode.storageKey }
+        }
+    }
+
+    fun updatePdfPageRange(start: String, end: String) {
+        _pdfPageRangeStart.value = start.filter { it.isDigit() }
+        _pdfPageRangeEnd.value = end.filter { it.isDigit() }
+    }
+
+    fun refreshOcrLanguagePacks() {
+        viewModelScope.launch(Dispatchers.IO) {
+            refreshOcrLanguagePacksInternal()
+        }
+    }
+
+    private fun refreshOcrLanguagePacksInternal() {
+        val diskSnapshots = ocrPackManager.snapshotStates().associateBy { it.pack }
+        _ocrLanguagePacks.value = _ocrLanguagePacks.value.map { current ->
+            if (current.isDownloading) {
+                current
+            } else {
+                diskSnapshots[current.pack] ?: current
+            }
+        }
+    }
+
+    private fun updatePackState(pack: OcrLanguagePack, transform: (OcrLanguagePackState) -> OcrLanguagePackState) {
+        _ocrLanguagePacks.value = _ocrLanguagePacks.value.map { state ->
+            if (state.pack == pack) transform(state) else state
+        }
+    }
+
+    fun downloadOcrLanguagePack(pack: OcrLanguagePack) {
+        if (packDownloadJobs[pack]?.isActive == true) return
+        updatePackState(pack) { it.copy(isDownloading = true, progress = 0f, error = null) }
+        packDownloadJobs[pack] = viewModelScope.launch {
+            val result = ocrPackManager.downloadPack(pack) { progress ->
+                updatePackState(pack) { it.copy(isDownloading = true, progress = progress, error = null) }
+            }
+            result.fold(
+                onSuccess = { sizeBytes ->
+                    updatePackState(pack) {
+                        it.copy(
+                            isDownloaded = true,
+                            sizeBytes = sizeBytes,
+                            isDownloading = false,
+                            progress = null,
+                            error = null
+                        )
+                    }
+                    _statusMessage.value = "${pack.displayName} offline OCR data downloaded."
+                },
+                onFailure = { error ->
+                    updatePackState(pack) {
+                        it.copy(
+                            isDownloading = false,
+                            progress = null,
+                            error = error.message ?: "Download failed."
+                        )
+                    }
+                    _statusMessage.value = error.message ?: "Failed to download ${pack.displayName} pack."
+                }
+            )
+            packDownloadJobs.remove(pack)
+        }
+    }
+
+    fun deleteOcrLanguagePack(pack: OcrLanguagePack) {
+        packDownloadJobs[pack]?.cancel()
+        packDownloadJobs.remove(pack)
+        viewModelScope.launch(Dispatchers.IO) {
+            ocrPackManager.deletePack(pack)
+            updatePackState(pack) {
+                it.copy(
+                    isDownloaded = false,
+                    sizeBytes = 0L,
+                    isDownloading = false,
+                    progress = null,
+                    error = null
+                )
+            }
+            _statusMessage.value = "Removed ${pack.displayName} offline OCR data."
+        }
+    }
+
     fun updateSelectedOcrImageUri(uri: Uri?) {
         _selectedOcrImageUri.value = uri
         if (uri != null) {
+            clearSelectedPdfDocument(silent = true)
             _statusMessage.value = "Selected document image for OCR processing."
         }
     }
@@ -699,17 +975,26 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     _batchProgressMessage.value = "Scanning image ${index + 1}/${queue.size}..."
                     val file = copyUriToTempFile(uri, context, "batch_img_$index.jpg")
                     if (file != null) {
-                        if (_isOfflineMode.value) {
-                            accumulatedOcr.append("--- Image ${index + 1} (Amharic - Offline) ---\n${getLocalOfflineOcrText()}\n\n")
+                        val result = withContext(Dispatchers.IO) {
+                            repository.performHybridOcr(
+                                imageFile = file,
+                                sourceLangHint = sourceHint,
+                                engineMode = _ocrEngineMode.value,
+                                isOfflineMode = _isOfflineMode.value,
+                                packManager = ocrPackManager,
+                                localRunner = localOcrRunner
+                            )
+                        }
+                        if (result.error != null) {
+                            accumulatedOcr.append("--- Image ${index + 1} (Error) ---\n${result.error}\n\n")
                         } else {
-                            val result = withContext(Dispatchers.IO) {
-                                repository.performOcrOnImage(file, sourceHint)
+                            if (result.engineUsed.isNotBlank()) {
+                                _lastOcrEngineUsed.value = result.engineUsed
                             }
-                            if (result.error != null) {
-                                accumulatedOcr.append("--- Image ${index + 1} (Error) ---\n${result.error}\n\n")
-                            } else {
-                                accumulatedOcr.append("--- Image ${index + 1} (${result.originalLanguage}) ---\n${result.transcription}\n\n")
-                            }
+                            val meta = listOf(result.originalLanguage, result.engineUsed)
+                                .filter { it.isNotBlank() }
+                                .joinToString(" • ")
+                            accumulatedOcr.append("--- Image ${index + 1} ($meta) ---\n${result.transcription}\n\n")
                         }
                     } else {
                         accumulatedOcr.append("--- Image ${index + 1} ---\nError: Failed to read input image.\n\n")
@@ -717,7 +1002,8 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                     _ocrExtractedText.value = accumulatedOcr.toString().trimEnd()
                 }
                 val elapsedSec = String.format(Locale.US, "%.1fs", (System.currentTimeMillis() - startMs) / 1000.0)
-                _ocrProcessingStats.value = "Batch OCR (${queue.size} images) finished in $elapsedSec"
+                val engineSuffix = _lastOcrEngineUsed.value?.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
+                _ocrProcessingStats.value = "Batch OCR (${queue.size} images) in $elapsedSec$engineSuffix"
                 _statusMessage.value = "Batch OCR completed! Click Translate if you want a translation."
                 _imageBatchQueue.value = emptyList()
             } catch (_: CancellationException) {
@@ -762,7 +1048,10 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                                 accumulated.append("--- Voice File ${index + 1} (Offline) ---\nሰላም ፣ ይህ ከመስመር ውጭ የተመዘገበ የድምፅ ቅጂ ግልባጭ ነው ።\n\n")
                             } else {
                                 val transcriptionResult = withContext(Dispatchers.IO) {
-                                    repository.transcribeAudio(file)
+                                    repository.transcribeAudio(
+                                        audioFile = file,
+                                        speakerLabels = _speakerLabelsEnabled.value
+                                    )
                                 }
                                 accumulated.append("--- Voice File ${index + 1} ---\n$transcriptionResult\n\n")
                             }
@@ -813,30 +1102,168 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 val sizeKb = (file.length() / 1024L).coerceAtLeast(1L)
 
-                if (_isOfflineMode.value) {
-                    _ocrExtractedText.value = getLocalOfflineOcrText()
-                    _ocrDetectedLanguage.value = "Amharic (Offline)"
-                    _ocrProcessingStats.value = "Offline fallback • ${sizeKb} KB image"
-                    _statusMessage.value = "Offline OCR completed. Tap Translate if you need a translation."
+                val result = withContext(Dispatchers.IO) {
+                    repository.performHybridOcr(
+                        imageFile = file,
+                        sourceLangHint = _selectedSourceLang.value,
+                        engineMode = _ocrEngineMode.value,
+                        isOfflineMode = _isOfflineMode.value,
+                        packManager = ocrPackManager,
+                        localRunner = localOcrRunner
+                    )
+                }
+                val elapsedSec = String.format(Locale.US, "%.1fs", (System.currentTimeMillis() - startMs) / 1000.0)
+                if (result.error != null) {
+                    _statusMessage.value = result.error
+                    _ocrProcessingStats.value = "Failed after $elapsedSec • ${sizeKb} KB"
                 } else {
-                    val result = withContext(Dispatchers.IO) {
-                        repository.performOcrOnImage(file, _selectedSourceLang.value)
-                    }
-                    val elapsedSec = String.format(Locale.US, "%.1fs", (System.currentTimeMillis() - startMs) / 1000.0)
-                    if (result.error != null) {
-                        _statusMessage.value = result.error
-                        _ocrProcessingStats.value = "Failed after $elapsedSec • ${sizeKb} KB"
-                    } else {
-                        _ocrExtractedText.value = result.transcription
-                        _ocrDetectedLanguage.value = result.originalLanguage
-                        _ocrProcessingStats.value = "OCR in $elapsedSec • ${sizeKb} KB optimized JPEG"
-                        _statusMessage.value = "OCR completed (${result.originalLanguage}). Tap Translate if needed."
-                    }
+                    val engineTag = result.engineUsed.ifBlank { _ocrEngineMode.value.label }
+                    _lastOcrEngineUsed.value = engineTag
+                    _ocrExtractedText.value = result.transcription
+                    _ocrDetectedLanguage.value = result.originalLanguage
+                    _ocrProcessingStats.value = "$engineTag • $elapsedSec • ${sizeKb} KB"
+                    _statusMessage.value = "OCR completed with $engineTag. Tap Translate if needed."
                 }
             } catch (_: CancellationException) {
                 // Handled by cancelActiveProcessing()
             } catch (e: Exception) {
                 _statusMessage.value = "OCR Error: ${e.message}"
+            } finally {
+                _ocrLoading.value = false
+            }
+        }
+    }
+
+    internal fun setSelectedPdfForTesting(doc: SelectedPdfDocument?) {
+        _selectedPdfDocument.value = doc
+        _pdfPageRangeStart.value = ""
+        _pdfPageRangeEnd.value = ""
+    }
+
+    fun selectPdfDocument(context: Context, uri: Uri) {
+        viewModelScope.launch {
+            _pdfInspectLoading.value = true
+            try {
+                val doc = PdfDocumentHelper.inspectAndStagePdf(context, uri)
+                _selectedOcrImageUri.value = null
+                _selectedPdfDocument.value = doc
+                _pdfPageRangeStart.value = ""
+                _pdfPageRangeEnd.value = ""
+                _statusMessage.value = "Loaded '${doc.displayName}' (${doc.formattedSummary()})."
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                _statusMessage.value = "PDF Load Error: ${e.message ?: "Unable to read PDF"}"
+            } finally {
+                _pdfInspectLoading.value = false
+            }
+        }
+    }
+
+    fun clearSelectedPdfDocument(silent: Boolean = false) {
+        val current = _selectedPdfDocument.value
+        _selectedPdfDocument.value = null
+        _pdfPageRangeStart.value = ""
+        _pdfPageRangeEnd.value = ""
+        if (current != null && current.localFilePath.isNotBlank()) {
+            viewModelScope.launch(Dispatchers.IO) {
+                try {
+                    val f = File(current.localFilePath)
+                    if (f.exists()) f.delete()
+                } catch (_: Exception) {}
+            }
+        }
+        if (!silent) {
+            _statusMessage.value = "Cleared selected PDF document."
+        }
+    }
+
+    fun triggerPdfScan(context: Context) {
+        val doc = _selectedPdfDocument.value
+        if (doc == null) {
+            _statusMessage.value = "Please select a PDF document first."
+            return
+        }
+
+        val parsedRange = try {
+            PdfDocumentHelper.parsePageRange(
+                startRaw = _pdfPageRangeStart.value,
+                endRaw = _pdfPageRangeEnd.value,
+                totalPages = doc.pageCount
+            )
+        } catch (e: IllegalArgumentException) {
+            _statusMessage.value = e.message ?: "Invalid page range."
+            return
+        }
+
+        activeProcessJob?.cancel()
+        activeProcessJob = viewModelScope.launch {
+            val startMs = System.currentTimeMillis()
+            _ocrLoading.value = true
+            _ocrExtractedText.value = ""
+            _ocrTranslationText.value = ""
+            _ocrBreakdownText.value = ""
+            _ocrDetectedLanguage.value = null
+            _statusMessage.value = if (_pdfScanMode.value == PdfScanMode.FAST_STUDY_SCAN) {
+                "Starting ultra-fast scan (${doc.pageCount} pages)..."
+            } else {
+                "Extracting PDF script (${doc.pageCount} pages)..."
+            }
+
+            val accumulated = StringBuilder()
+            var lastEngine = _pdfScanMode.value.shortLabel
+            var encounteredError = false
+
+            try {
+                repository.scanPdfDocument(
+                    pdfFile = File(doc.localFilePath),
+                    totalPages = doc.pageCount,
+                    scanMode = _pdfScanMode.value,
+                    pageRange = parsedRange,
+                    sourceLangHint = _selectedSourceLang.value,
+                    engineMode = _ocrEngineMode.value,
+                    isOfflineMode = _isOfflineMode.value,
+                    packManager = ocrPackManager,
+                    localRunner = localOcrRunner,
+                    tempWorkDir = context.cacheDir
+                ).flowOn(Dispatchers.IO).collect { event ->
+                    when (event) {
+                        is PdfScanEvent.Progress -> {
+                            _statusMessage.value = event.message
+                        }
+                        is PdfScanEvent.Chunk -> {
+                            if (event.engineUsed.isNotBlank()) {
+                                lastEngine = event.engineUsed
+                            }
+                            accumulated.append(event.deltaText)
+                            _ocrExtractedText.value = accumulated.toString()
+                        }
+                        is PdfScanEvent.Complete -> {
+                            val elapsedSec = String.format(Locale.US, "%.1fs", (System.currentTimeMillis() - startMs) / 1000.0)
+                            lastEngine = event.engineUsed.ifBlank { lastEngine }
+                            _lastOcrEngineUsed.value = lastEngine
+                            _ocrExtractedText.value = event.fullText
+                            _ocrDetectedLanguage.value = event.detectedLanguage
+                            val pagesScanned = parsedRange?.count() ?: doc.pageCount
+                            _ocrProcessingStats.value = "$lastEngine • $pagesScanned pp • $elapsedSec"
+                            _statusMessage.value = "PDF scanned ($pagesScanned pages in $elapsedSec). Tap Translate if needed."
+                        }
+                        is PdfScanEvent.Error -> {
+                            encounteredError = true
+                            val elapsedSec = String.format(Locale.US, "%.1fs", (System.currentTimeMillis() - startMs) / 1000.0)
+                            _ocrProcessingStats.value = "PDF scan failed after $elapsedSec"
+                            _statusMessage.value = event.message
+                        }
+                    }
+                }
+                if (!encounteredError && _ocrExtractedText.value.isNotBlank() && _ocrDetectedLanguage.value == null) {
+                    val elapsedSec = String.format(Locale.US, "%.1fs", (System.currentTimeMillis() - startMs) / 1000.0)
+                    _ocrProcessingStats.value = "$lastEngine • $elapsedSec"
+                }
+            } catch (_: CancellationException) {
+                // Handled by cancelActiveProcessing()
+            } catch (e: Exception) {
+                _statusMessage.value = "PDF Scan Error: ${e.message ?: "Unable to scan PDF"}"
             } finally {
                 _ocrLoading.value = false
             }
@@ -972,6 +1399,10 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
 
     // Audio recording functions (persisted in filesDir/voice_recordings/ + Room voice_recordings table)
     fun startMicrophoneRecording() {
+        if (_voiceCaptureMode.value == VoiceCaptureMode.LIVE) {
+            startLiveTranscription()
+            return
+        }
         viewModelScope.launch {
             audioPlayer.stop()
             _playingAudioPath.value = null
@@ -1013,7 +1444,165 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun startLiveTranscription() {
+        if (_isOfflineMode.value) {
+            _liveTranscriptionState.value = LiveTranscriptionUiState(
+                status = LiveStreamStatus.ERROR,
+                errorMessage = "Turn off Offline Mode to stream live transcription."
+            )
+            _statusMessage.value = "Turn off Offline Mode to use Live transcription, or switch to Standard mode."
+            return
+        }
+        viewModelScope.launch {
+            audioPlayer.stop()
+            _playingAudioPath.value = null
+            val recordingsDir = audioRecorder.getVoiceRecordingsDir().apply { mkdirs() }
+            val fileName = "live_voice_${System.currentTimeMillis()}.wav"
+            val outputFile = File(recordingsDir, fileName)
+            val cacheDir = getApplication<Application>().cacheDir
+            val geminiKey = withContext(Dispatchers.IO) { repository.getActiveGeminiByokApiKey() }
+            val sourceHint = _selectedSourceLang.value
+            val speakerLabels = _speakerLabelsEnabled.value
+
+            _activeTranscriptionText.value = ""
+            _activeTranslationText.value = ""
+            _studyBreakdownText.value = ""
+            _detectedLanguage.value = null
+            _recordingDuration.value = 0
+            _recordingAmplitudes.value = List(AudioRecorder.WAVEFORM_BAR_COUNT) { AudioRecorder.MIN_BAR_AMPLITUDE }
+
+            val started = withContext(Dispatchers.IO) {
+                liveTranscriptionController.start(
+                    outputWavFile = outputFile,
+                    tempCacheDir = cacheDir,
+                    geminiByokApiKey = geminiKey,
+                    sourceLangHint = sourceHint,
+                    speakerLabels = speakerLabels,
+                    onStatusChanged = { status, transport, errorMsg ->
+                        _liveTranscriptionState.value = LiveTranscriptionUiState(
+                            status = status,
+                            transportLabel = transport,
+                            errorMessage = errorMsg
+                        )
+                    },
+                    onAmplitude = { sample ->
+                        _recordingAmplitudes.value = AudioRecorder.appendWaveformSample(
+                            history = _recordingAmplitudes.value,
+                            sample = sample
+                        )
+                    },
+                    onLiveTextAppended = { chunk ->
+                        appendLiveTranscriptSegment(chunk)
+                    },
+                    onTranscribeRollingSegment = { segFile ->
+                        val res = repository.transcribeAndDetectAudio(
+                            audioFile = segFile,
+                            sourceLangHint = sourceHint,
+                            speakerLabels = speakerLabels
+                        )
+                        if (res.error == null) res.transcription else null
+                    }
+                )
+            }
+
+            if (started) {
+                recordedFile = outputFile
+                _activeAudioFilePath.value = outputFile.absolutePath
+                _activeAudioFileName.value = fileName
+                _activeAudioSizeKb.value = null
+                _isRecording.value = true
+                _statusMessage.value = if (!geminiKey.isNullOrBlank()) {
+                    "Live stream starting with Gemini Transcribe Live 1..."
+                } else {
+                    "Live streaming active — saving local WAV backup."
+                }
+                recordTimerJob?.cancel()
+                recordTimerJob = viewModelScope.launch {
+                    while (_isRecording.value) {
+                        delay(1000)
+                        _recordingDuration.value += 1
+                    }
+                }
+            } else {
+                _recordingAmplitudes.value = emptyList()
+                _liveTranscriptionState.value = LiveTranscriptionUiState(
+                    status = LiveStreamStatus.ERROR,
+                    errorMessage = "Could not open microphone for live transcription."
+                )
+                _statusMessage.value = "Failed to open microphone. Check permissions."
+            }
+        }
+    }
+
+    private fun appendLiveTranscriptSegment(rawSegment: String) {
+        if (rawSegment.isEmpty()) return
+        synchronized(liveTranscriptLock) {
+            val current = _activeTranscriptionText.value
+            val updated = when {
+                current.isEmpty() -> rawSegment.trimStart()
+                current.last().isWhitespace() || rawSegment.first().isWhitespace() -> current + rawSegment
+                rawSegment.first() in listOf('.', ',', '!', '?', '።', '፣', '፤', '?', ':', ';') -> current + rawSegment
+                else -> "$current $rawSegment"
+            }
+            _activeTranscriptionText.value = updated
+        }
+    }
+
+    fun stopLiveTranscription() {
+        viewModelScope.launch {
+            recordTimerJob?.cancel()
+            amplitudeSamplerJob?.cancel()
+            val duration = _recordingDuration.value
+            val transport = _liveTranscriptionState.value.transportLabel.ifBlank { "Live Stream" }
+            _isRecording.value = false
+            _recordingAmplitudes.value = emptyList()
+            _liveTranscriptionState.value = LiveTranscriptionUiState(
+                status = LiveStreamStatus.FINALIZING,
+                transportLabel = transport
+            )
+
+            val fileObj = liveTranscriptionController.stop()
+            _liveTranscriptionState.value = LiveTranscriptionUiState(status = LiveStreamStatus.IDLE)
+
+            if (fileObj != null && fileObj.exists() && fileObj.length() > 44L) {
+                val chosenName = _activeAudioDisplayName.value.trim().ifEmpty {
+                    "Live Recording #${voiceRecordingsList.value.size + 1}"
+                }
+                val now = System.currentTimeMillis()
+                val entity = VoiceRecordingEntity(
+                    name = chosenName,
+                    filePath = fileObj.absolutePath,
+                    durationSeconds = duration,
+                    sizeBytes = fileObj.length(),
+                    createdAt = now,
+                    cloudId = FirestoreSyncRepository.generateCloudId("voice"),
+                    ownerUid = _authenticatedUser.value?.uid.orEmpty(),
+                    updatedAt = now
+                )
+                withContext(Dispatchers.IO) {
+                    repository.saveVoiceRecording(entity)
+                    syncCoordinator?.pushVoiceMetadata(entity)
+                }
+                updateActiveAudioState(fileObj, chosenName)
+                val sizeKb = (fileObj.length() / 1024L).coerceAtLeast(1L)
+                _lastProcessingStats.value = "$transport • ${duration}s • ${sizeKb} KB WAV saved"
+                if (_activeTranscriptionText.value.isNotBlank()) {
+                    _statusMessage.value = "Live session '$chosenName' saved to Library."
+                } else {
+                    _statusMessage.value = "Audio saved as '$chosenName'. Tap Transcribe Voice Audio to process the full recording."
+                }
+            } else {
+                updateActiveAudioState(null)
+                _statusMessage.value = "Live recording stopped — no audio was captured."
+            }
+        }
+    }
+
     fun stopAndProcessRecording() {
+        if (liveControllerInitialized && liveTranscriptionController.isActive()) {
+            stopLiveTranscription()
+            return
+        }
         viewModelScope.launch {
             recordTimerJob?.cancel()
             amplitudeSamplerJob?.cancel()
@@ -1472,6 +2061,7 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                         repository.transcribeAndDetectAudio(
                             audioFile = file,
                             sourceLangHint = _selectedSourceLang.value,
+                            speakerLabels = _speakerLabelsEnabled.value,
                             onProgress = { progressMsg ->
                                 _statusMessage.value = progressMsg
                             }
@@ -1482,9 +2072,10 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
                         _statusMessage.value = result.error
                         _lastProcessingStats.value = "Failed after $elapsedSec • ${sizeKb} KB"
                     } else {
+                        val engineSuffix = result.engineUsed.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
                         _activeTranscriptionText.value = result.transcription
                         _detectedLanguage.value = result.originalLanguage
-                        _lastProcessingStats.value = "Transcribed in $elapsedSec • ${sizeKb} KB audio"
+                        _lastProcessingStats.value = "Transcribed in $elapsedSec • ${sizeKb} KB$engineSuffix"
                         _statusMessage.value = "Transcribed (${result.originalLanguage}). Tap Translate Text if needed."
                     }
                 }
@@ -1666,39 +2257,162 @@ class WorkspaceViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    // On-device Text-To-Speech pronunciation helper
-    fun speakPronunciation(context: Context, text: String, languageTag: String = "am-ET") {
+    fun stopSpeechPronunciation() {
+        activeTtsJob?.cancel()
+        activeTtsJob = null
+        _ttsSynthesizing.value = false
+        val activeKey = _ttsPlayingKey.value
+        _ttsPlayingKey.value = null
+        if (activeKey != null) {
+            audioPlayer.stop()
+            _playingAudioPath.value = null
+        }
+        try {
+            ttsEngine?.stop()
+        } catch (_: Exception) {}
+    }
+
+    fun previewTtsVoice(context: Context, preset: TtsVoicePreset = _ttsVoicePreset.value) {
+        updateTtsVoicePreset(preset)
+        val sample = "ሰላም! Welcome to Abyssinia Study."
+        speakPronunciation(context = context, text = sample, languageTag = "am-ET", forceRestart = true)
+    }
+
+    // Gemini Natural Speech TTS pronunciation with bounded WAV cache & automatic Android TTS offline fallback
+    fun speakPronunciation(
+        context: Context,
+        text: String,
+        languageTag: String = "am-ET",
+        forceRestart: Boolean = false
+    ) {
         val cleanText = text.trim()
         if (cleanText.isEmpty()) {
             _statusMessage.value = "Nothing to pronounce yet."
             return
         }
+
+        if (!forceRestart && _ttsPlayingKey.value == cleanText && (_ttsSynthesizing.value || _playingAudioPath.value != null)) {
+            stopSpeechPronunciation()
+            return
+        }
+
+        stopSpeechPronunciation()
+        _ttsPlayingKey.value = cleanText
+
+        val useGeminiSpeech = _geminiTtsEnabled.value
+        if (!useGeminiSpeech) {
+            speakWithDeviceAndroidTts(context, cleanText, languageTag, fallbackReason = null)
+            return
+        }
+
+        val voicePreset = _ttsVoicePreset.value
+        val languageHint = if (cleanText.any { it in '\u1200'..'\u137F' }) {
+            _ocrDetectedLanguage.value ?: _detectedLanguage.value ?: _selectedSourceLang.value
+        } else {
+            languageTag
+        }
+
+        activeTtsJob = viewModelScope.launch {
+            _ttsSynthesizing.value = true
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    repository.synthesizeNaturalSpeech(
+                        text = cleanText,
+                        voiceName = voicePreset.voiceName,
+                        languageHint = languageHint,
+                        cache = ttsCache,
+                        isOfflineMode = _isOfflineMode.value
+                    )
+                }
+                _ttsSynthesizing.value = false
+                when (result) {
+                    is SpeechPronunciationResult.GeminiAudio -> {
+                        val started = audioPlayer.play(
+                            filePath = result.wavFile.absolutePath,
+                            onCompletion = {
+                                _playingAudioPath.value = null
+                                if (_ttsPlayingKey.value == cleanText) {
+                                    _ttsPlayingKey.value = null
+                                }
+                            },
+                            onError = { err ->
+                                _playingAudioPath.value = null
+                                if (_ttsPlayingKey.value == cleanText) {
+                                    _ttsPlayingKey.value = null
+                                }
+                                speakWithDeviceAndroidTts(context, cleanText, languageTag, fallbackReason = err)
+                            }
+                        )
+                        if (started) {
+                            _playingAudioPath.value = result.wavFile.absolutePath
+                            _statusMessage.value = if (result.fromCache) {
+                                "Playing cached Gemini ${voicePreset.displayLabel} voice."
+                            } else {
+                                "Pronouncing with Gemini ${voicePreset.displayLabel} voice."
+                            }
+                        } else {
+                            speakWithDeviceAndroidTts(context, cleanText, languageTag, fallbackReason = "Audio player unavailable")
+                        }
+                    }
+                    is SpeechPronunciationResult.FallbackDeviceTts -> {
+                        speakWithDeviceAndroidTts(context, cleanText, languageTag, fallbackReason = result.reason)
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                _ttsSynthesizing.value = false
+                speakWithDeviceAndroidTts(context, cleanText, languageTag, fallbackReason = e.message)
+            }
+        }
+    }
+
+    private fun speakWithDeviceAndroidTts(
+        context: Context,
+        cleanText: String,
+        languageTag: String,
+        fallbackReason: String?
+    ) {
         val locale = Locale.forLanguageTag(languageTag)
         if (ttsEngine != null && ttsReady) {
             val availability = ttsEngine?.isLanguageAvailable(locale) ?: TextToSpeech.LANG_MISSING_DATA
             if (availability >= TextToSpeech.LANG_AVAILABLE) {
                 ttsEngine?.language = locale
+                if (!fallbackReason.isNullOrBlank()) {
+                    _statusMessage.value = "Using device voice ($fallbackReason)."
+                }
             } else {
                 ttsEngine?.language = Locale.US
-                _statusMessage.value = "Device TTS lacks $languageTag voice pack; using default device voice."
+                _statusMessage.value = if (!fallbackReason.isNullOrBlank()) {
+                    "Offline/device TTS ($fallbackReason); device lacks $languageTag pack."
+                } else {
+                    "Device TTS lacks $languageTag voice pack; using default device voice."
+                }
             }
             ttsEngine?.speak(cleanText, TextToSpeech.QUEUE_FLUSH, null, "amharic_tts_${System.currentTimeMillis()}")
+            _ttsPlayingKey.value = null
             return
         }
 
-        ttsEngine = TextToSpeech(context.applicationContext) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                ttsReady = true
-                val availability = ttsEngine?.isLanguageAvailable(locale) ?: TextToSpeech.LANG_MISSING_DATA
-                if (availability >= TextToSpeech.LANG_AVAILABLE) {
-                    ttsEngine?.language = locale
+        try {
+            ttsEngine = TextToSpeech(context.applicationContext) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    ttsReady = true
+                    val availability = ttsEngine?.isLanguageAvailable(locale) ?: TextToSpeech.LANG_MISSING_DATA
+                    if (availability >= TextToSpeech.LANG_AVAILABLE) {
+                        ttsEngine?.language = locale
+                    } else {
+                        ttsEngine?.language = Locale.US
+                    }
+                    ttsEngine?.speak(cleanText, TextToSpeech.QUEUE_FLUSH, null, "amharic_tts_init")
                 } else {
-                    ttsEngine?.language = Locale.US
+                    _statusMessage.value = "On-device Text-to-Speech unavailable on this device."
                 }
-                ttsEngine?.speak(cleanText, TextToSpeech.QUEUE_FLUSH, null, "amharic_tts_init")
-            } else {
-                _statusMessage.value = "On-device Text-to-Speech unavailable on this device."
+                _ttsPlayingKey.value = null
             }
+        } catch (_: Exception) {
+            _ttsPlayingKey.value = null
+            _statusMessage.value = "On-device Text-to-Speech unavailable on this device."
         }
     }
 

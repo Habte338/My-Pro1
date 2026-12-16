@@ -208,54 +208,82 @@ class ComposeUiTabsTest {
     // 4. OCR tab with User Interaction — Scan extracts script ONLY into isolated OCR box, Translate runs ONLY on click
     @Test
     fun testOcrTabNavigationAndInteraction() {
+        val packManager = com.example.ocr.OcrLanguagePackManager(app, minValidBytes = 1L)
+        val amhPack = packManager.getPackFile(com.example.ocr.OcrLanguagePack.AMHARIC).apply {
+            parentFile?.mkdirs()
+            writeBytes(byteArrayOf(1, 2, 3, 4))
+        }
+        val fakeLocalRunner = object : com.example.ocr.LocalOcrRunner {
+            override suspend fun recognizeWithTesseract(imageFile: java.io.File, dataPath: String, languages: String): String {
+                return "ሰላም ጤና ይስጥልኝ! የኦፍላይን ጽሑፍ ።"
+            }
+            override suspend fun recognizeWithMlKit(imageFile: java.io.File): String = "Hello Offline"
+        }
+        viewModel.setOcrOfflineProvidersForTesting(packManager, fakeLocalRunner)
         viewModel.setOfflineMode(true)
         // Seed distinct text in Voice Transcription box to prove OCR never overwrites Voice box
         viewModel.updateActiveTranscriptionText("VOICE_ONLY_SENTINEL")
         viewModel.updateActiveTranslationText("VOICE_TRANSLATION_SENTINEL")
 
-        composeTestRule.setContent {
-            MyApplicationTheme {
-                MainAppScreen(viewModel = viewModel)
+        try {
+            composeTestRule.setContent {
+                MyApplicationTheme {
+                    MainAppScreen(viewModel = viewModel)
+                }
             }
-        }
-        composeTestRule.onNodeWithText("OCR").performClick()
-        composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithText("OCR").assertExists()
+            composeTestRule.onNodeWithText("OCR").performClick()
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithText("OCR").assertExists()
 
-        // Interaction 1: Tap "Sample Doc" button (loads off UI thread)
-        composeTestRule.onNodeWithTag("ocr_sample_doc_button").performScrollTo().assertIsEnabled().performClick()
-        composeTestRule.waitUntil(timeoutMillis = 5_000) {
-            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
-            Thread.sleep(25)
-            viewModel.selectedOcrImageUri.value != null ||
-                (viewModel.statusMessage.value?.startsWith("Error") == true)
-        }
-        assertNotNull(
-            "Sample Doc interaction must select an image URI (status=${viewModel.statusMessage.value})",
-            viewModel.selectedOcrImageUri.value
-        )
+            // Interaction 1: Tap "Sample Doc" button (loads off UI thread)
+            composeTestRule.onNodeWithTag("ocr_sample_doc_button").performScrollTo().assertIsEnabled().performClick()
+            composeTestRule.waitUntil(timeoutMillis = 5_000) {
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                Thread.sleep(25)
+                viewModel.selectedOcrImageUri.value != null ||
+                    (viewModel.statusMessage.value?.startsWith("Error") == true)
+            }
+            assertNotNull(
+                "Sample Doc interaction must select an image URI (status=${viewModel.statusMessage.value})",
+                viewModel.selectedOcrImageUri.value
+            )
 
-        // Interaction 2: Tap Scan Document -> populates isolated ocrExtractedText ONLY, leaves translation blank & Voice box intact
-        composeTestRule.onNodeWithTag("ocr_scan_button").performScrollTo().assertIsEnabled().performClick()
-        composeTestRule.waitUntil(timeoutMillis = 10_000) {
+            // Allow async previewBitmap decode to complete so card height settles before scrolling to Scan button
+            Thread.sleep(100)
             org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
-            Thread.sleep(25)
-            !viewModel.ocrLoading.value && viewModel.ocrExtractedText.value.isNotBlank()
-        }
-        assertTrue(viewModel.ocrExtractedText.value.isNotBlank())
-        assertEquals("OCR scan must NOT auto-translate", "", viewModel.ocrTranslationText.value)
-        assertEquals("OCR must NEVER overwrite Voice transcription box", "VOICE_ONLY_SENTINEL", viewModel.activeTranscriptionText.value)
-        assertEquals("OCR must NEVER overwrite Voice translation box", "VOICE_TRANSLATION_SENTINEL", viewModel.activeTranslationText.value)
+            composeTestRule.waitForIdle()
 
-        // Interaction 3: Click Translate Script -> populates isolated ocrTranslationText ONLY on user demand
-        composeTestRule.onNodeWithTag("ocr_translate_button").performScrollTo().assertIsEnabled().performClick()
-        composeTestRule.waitUntil(timeoutMillis = 10_000) {
-            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
-            Thread.sleep(25)
-            viewModel.ocrTranslationText.value.isNotBlank()
+            // Interaction 2: Tap Scan Document -> populates isolated ocrExtractedText via offline fallback ONLY
+            composeTestRule.onNodeWithTag("ocr_scan_button").performScrollTo().assertIsEnabled().performClick()
+            composeTestRule.waitUntil(timeoutMillis = 10_000) {
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                Thread.sleep(25)
+                !viewModel.ocrLoading.value && (
+                    viewModel.ocrExtractedText.value.isNotBlank() ||
+                        viewModel.ocrProcessingStats.value?.startsWith("Failed") == true
+                    )
+            }
+            assertTrue(
+                "Expected offline Amharic OCR text (text='${viewModel.ocrExtractedText.value}', stats='${viewModel.ocrProcessingStats.value}', status='${viewModel.statusMessage.value}', toast='${org.robolectric.shadows.ShadowToast.getTextOfLatestToast()}')",
+                viewModel.ocrExtractedText.value.contains("ሰላም")
+            )
+            assertEquals("OCR scan must NOT auto-translate", "", viewModel.ocrTranslationText.value)
+            assertEquals("OCR must NEVER overwrite Voice transcription box", "VOICE_ONLY_SENTINEL", viewModel.activeTranscriptionText.value)
+            assertEquals("OCR must NEVER overwrite Voice translation box", "VOICE_TRANSLATION_SENTINEL", viewModel.activeTranslationText.value)
+            composeTestRule.onNodeWithTag("ocr_rescan_change_engine_button").performScrollTo().assertExists()
+
+            // Interaction 3: Click Translate Script -> populates isolated ocrTranslationText ONLY on user demand
+            composeTestRule.onNodeWithTag("ocr_translate_button").performScrollTo().assertIsEnabled().performClick()
+            composeTestRule.waitUntil(timeoutMillis = 10_000) {
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                Thread.sleep(25)
+                viewModel.ocrTranslationText.value.isNotBlank()
+            }
+            assertTrue(viewModel.ocrTranslationText.value.isNotBlank())
+            assertEquals("OCR translate must NOT overwrite Voice translation box", "VOICE_TRANSLATION_SENTINEL", viewModel.activeTranslationText.value)
+        } finally {
+            amhPack.delete()
         }
-        assertTrue(viewModel.ocrTranslationText.value.isNotBlank())
-        assertEquals("OCR translate must NOT overwrite Voice translation box", "VOICE_TRANSLATION_SENTINEL", viewModel.activeTranslationText.value)
     }
 
     // 5. Review Screen with Multiple User Interactions (Fidel tap, Flashcard mastery toggle, Quiz submit)
@@ -1158,6 +1186,372 @@ class ComposeUiTabsTest {
         composeTestRule.onNodeWithTag("settings_app_name").assertTextEquals("Abyssinia Study")
         composeTestRule.onNodeWithTag("settings_developed_by_htg").assertTextEquals("Developed by HTG")
     }
+
+    // 14. PROTOCOLS, OFFLINE PACK MANAGER & SHORTCUT INTENT PARSING
+    @Test
+    fun testGeminiTranscribeProtocolsPackManagerAndHomeShortcuts() = kotlinx.coroutines.runBlocking {
+        // Gemini Transcribe 1 request JSON with and without speaker labels
+        val withSpeakers = com.example.data.api.GeminiTranscribeProtocol.buildInteractionRequestJson(
+            fileUri = "https://generativelanguage.googleapis.com/v1beta/files/abc",
+            mimeType = "audio/ogg",
+            speakerLabels = true
+        )
+        val withSpeakersJson = org.json.JSONObject(withSpeakers)
+        assertEquals("gemini-transcribe-1", withSpeakersJson.getString("model"))
+        assertEquals("audio/ogg", withSpeakersJson.getJSONArray("input").getJSONObject(0).getString("mime_type"))
+        assertEquals(
+            "speaker",
+            withSpeakersJson.getJSONObject("generation_config")
+                .getJSONObject("transcription_config")
+                .getJSONObject("mode")
+                .getString("diarization_mode")
+        )
+
+        val withoutSpeakers = com.example.data.api.GeminiTranscribeProtocol.buildInteractionRequestJson(
+            fileUri = "https://generativelanguage.googleapis.com/v1beta/files/abc",
+            mimeType = "audio/m4a",
+            speakerLabels = false
+        )
+        assertFalse(withoutSpeakers.contains("diarization_mode"))
+
+        assertEquals(
+            "https://generativelanguage.googleapis.com/v1beta/files/xyz",
+            com.example.data.api.GeminiTranscribeProtocol.extractUploadedFileUri(
+                """{"file":{"uri":"https://generativelanguage.googleapis.com/v1beta/files/xyz"}}"""
+            )
+        )
+        assertEquals("Speaker 1", com.example.data.api.GeminiTranscribeProtocol.formatSpeakerTag("spk:0"))
+        assertEquals("Speaker 2", com.example.data.api.GeminiTranscribeProtocol.formatSpeakerTag("spk:1"))
+
+        val interactionJson = """
+            {
+              "steps": [
+                {
+                  "outputs": [
+                    {"text": "ሰላም", "speaker": "spk:0"},
+                    {"text": "እንዴት ነህ?", "speaker": "spk:0"},
+                    {"text": "ደህና ነኝ", "speaker": "spk:1"}
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+        val diarized = com.example.data.api.GeminiTranscribeProtocol.extractTranscriptFromInteraction(interactionJson, includeSpeakers = true)
+        assertEquals("Speaker 1: ሰላም እንዴት ነህ?\nSpeaker 2: ደህና ነኝ", diarized)
+
+        // Gemini Transcribe Live 1 protocol serialization & parsing
+        val setupJson = com.example.audio.GeminiTranscribeLiveProtocol.buildSetupMessageJson("Amharic (አማርኛ)", speakerLabels = true)
+        val setupObj = org.json.JSONObject(setupJson).getJSONObject("setup")
+        assertEquals("models/gemini-transcribe-live-1", setupObj.getString("model"))
+        assertTrue(setupJson.contains("Speaker 1:"))
+        val chunkJson = com.example.audio.GeminiTranscribeLiveProtocol.buildRealtimePcmChunkJson(byteArrayOf(1, 2, 3, 4))
+        val chunkMime = org.json.JSONObject(chunkJson)
+            .getJSONObject("realtime_input")
+            .getJSONArray("media_chunks")
+            .getJSONObject(0)
+            .getString("mime_type")
+        assertEquals("audio/pcm;rate=16000", chunkMime)
+        assertEquals(
+            com.example.audio.LiveServerEvent.SetupComplete,
+            com.example.audio.GeminiTranscribeLiveProtocol.extractServerEvent("""{"setupComplete":{}}""")
+        )
+        val transcriptEvt = com.example.audio.GeminiTranscribeLiveProtocol.extractServerEvent(
+            """{"serverContent":{"inputTranscription":{"text":"ሰላም"},"turnComplete":true}}"""
+        )
+        assertEquals(com.example.audio.LiveServerEvent.TranscriptText("ሰላም", true), transcriptEvt)
+        val errEvt = com.example.audio.GeminiTranscribeLiveProtocol.extractServerEvent("""{"error":{"message":"Quota exceeded"}}""")
+        assertEquals(com.example.audio.LiveServerEvent.Error("Quota exceeded"), errEvt)
+
+        // OcrLanguagePackManager atomic download + HybridOcrRouter offline Amharic vs English + delete
+        val payload = ByteArray(128) { 42 }
+        val mockHttp = okhttp3.OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                okhttp3.Response.Builder()
+                    .request(chain.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(okhttp3.ResponseBody.create(null, payload))
+                    .header("Content-Length", payload.size.toString())
+                    .build()
+            }
+            .build()
+        val packManager = com.example.ocr.OcrLanguagePackManager(app, httpClient = mockHttp, minValidBytes = 64L)
+        packManager.deletePack(com.example.ocr.OcrLanguagePack.AMHARIC)
+        packManager.deletePack(com.example.ocr.OcrLanguagePack.ENGLISH)
+        assertFalse(packManager.isPackInstalled(com.example.ocr.OcrLanguagePack.AMHARIC))
+
+        val progressSeen = mutableListOf<Float?>()
+        val dlResult = packManager.downloadPack(com.example.ocr.OcrLanguagePack.AMHARIC) { progressSeen.add(it) }
+        assertTrue(dlResult.isSuccess)
+        assertEquals(128L, dlResult.getOrNull())
+        assertTrue(packManager.isPackInstalled(com.example.ocr.OcrLanguagePack.AMHARIC))
+        assertTrue(progressSeen.contains(1f))
+
+        val fakeImg = java.io.File.createTempFile("hybrid_test", ".jpg").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val runner = object : com.example.ocr.LocalOcrRunner {
+            override suspend fun recognizeWithTesseract(imageFile: java.io.File, dataPath: String, languages: String): String =
+                "TESS($languages): ሰላም"
+            override suspend fun recognizeWithMlKit(imageFile: java.io.File): String = "MLKIT: Hello"
+        }
+        try {
+            val amhOffline = com.example.ocr.HybridOcrRouter.execute(
+                imageFile = fakeImg,
+                sourceLangHint = "Amharic (አማርኛ)",
+                engineMode = com.example.ocr.OcrEngineMode.AUTOMATIC,
+                isOfflineMode = true,
+                packManager = packManager,
+                localRunner = runner,
+                onlineGeminiScan = { com.example.data.OcrResult() }
+            )
+            assertEquals("TESS(amh): ሰላም", amhOffline.transcription)
+
+            val engOffline = com.example.ocr.HybridOcrRouter.execute(
+                imageFile = fakeImg,
+                sourceLangHint = "English",
+                engineMode = com.example.ocr.OcrEngineMode.AUTOMATIC,
+                isOfflineMode = true,
+                packManager = packManager,
+                localRunner = runner,
+                onlineGeminiScan = { com.example.data.OcrResult() }
+            )
+            assertEquals("MLKIT: Hello", engOffline.transcription)
+        } finally {
+            fakeImg.delete()
+            packManager.deletePack(com.example.ocr.OcrLanguagePack.AMHARIC)
+        }
+        assertFalse(packManager.isPackInstalled(com.example.ocr.OcrLanguagePack.AMHARIC))
+
+        // HomeShortcutManager launch intent building & replay-safe consumption
+        val ocrIntent = com.example.utils.HomeShortcutManager.buildLaunchIntent(app, com.example.utils.AppShortcutTarget.OCR)
+        assertEquals(com.example.utils.AppShortcutTarget.OCR, com.example.utils.HomeShortcutManager.consumeShortcutTarget(ocrIntent))
+        assertNull(com.example.utils.HomeShortcutManager.extractShortcutTarget(ocrIntent))
+
+        val voiceIntent = com.example.utils.HomeShortcutManager.buildLaunchIntent(app, com.example.utils.AppShortcutTarget.VOICE)
+        assertEquals(com.example.utils.AppShortcutTarget.VOICE, com.example.utils.HomeShortcutManager.consumeShortcutTarget(voiceIntent))
+        assertNull(com.example.utils.HomeShortcutManager.extractShortcutTarget(voiceIntent))
+    }
+
+    // 15. HYBRID OCR PICKER SHEET, INFO DIALOG, LIVE TOGGLE, SPEAKER LABELS & SHORTCUT ROUTING
+    @Test
+    fun testHybridOcrPickerVoiceLiveControlsSettingsAndShortcutRouting() {
+        val authFlow = kotlinx.coroutines.flow.MutableStateFlow<com.example.auth.AuthenticatedUser?>(null)
+        val pendingShortcut = androidx.compose.runtime.mutableStateOf<com.example.utils.AppShortcutTarget?>(
+            com.example.utils.AppShortcutTarget.OCR
+        )
+
+        composeTestRule.setContent {
+            AppContent(
+                authUserFlow = authFlow,
+                initialAuthUser = null,
+                attemptSilentSignInOnLaunch = false,
+                injectedViewModel = viewModel,
+                pendingShortcutTarget = pendingShortcut.value,
+                onConsumePendingShortcutTarget = { pendingShortcut.value = null },
+                onCustomSignInClick = {
+                    authFlow.value = com.example.auth.AuthenticatedUser(
+                        uid = "uid_shortcut_tester",
+                        email = "shortcut@example.com",
+                        displayName = "Shortcut Tester"
+                    )
+                }
+            )
+        }
+
+        // Sign in while OCR shortcut target is queued -> lands straight on OCR tab
+        composeTestRule.onNodeWithTag("google_sign_in_button").performScrollTo().performClick()
+        composeTestRule.waitUntil(timeoutMillis = 5_000) {
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            pendingShortcut.value == null
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("ocr_pin_shortcut_button").assertExists()
+        composeTestRule.onNodeWithTag("ocr_engine_selector_row").assertExists()
+
+        // Open info dialog and dismiss
+        composeTestRule.onNodeWithTag("ocr_engine_info_button").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("ocr_engine_info_ok_button").assertExists().performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("ocr_engine_info_ok_button").assertDoesNotExist()
+
+        // Open OCR engine picker sheet -> verify all 4 options and both language packs, then select Tesseract
+        composeTestRule.onNodeWithTag("ocr_engine_selector_row").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("ocr_engine_option_automatic").assertExists()
+        composeTestRule.onNodeWithTag("ocr_engine_option_online_gemini").assertExists()
+        composeTestRule.onNodeWithTag("ocr_engine_option_tesseract").assertExists()
+        composeTestRule.onNodeWithTag("ocr_engine_option_ml_kit").assertExists()
+        composeTestRule.onNodeWithTag("sheet_ocr_pack_eng").performScrollTo().assertExists()
+        composeTestRule.onNodeWithTag("sheet_ocr_pack_amh").performScrollTo().assertExists()
+        composeTestRule.onNodeWithTag("ocr_engine_option_tesseract").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(com.example.ocr.OcrEngineMode.TESSERACT, viewModel.ocrEngineMode.value)
+
+        // Dispatch Voice shortcut while signed in -> jumps straight to Voice tab
+        composeTestRule.runOnUiThread {
+            pendingShortcut.value = com.example.utils.AppShortcutTarget.VOICE
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("voice_pin_shortcut_button").assertExists()
+        composeTestRule.onNodeWithTag("voice_mode_standard_button").assertExists()
+        composeTestRule.onNodeWithTag("voice_mode_live_button").performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(com.example.audio.VoiceCaptureMode.LIVE, viewModel.voiceCaptureMode.value)
+
+        composeTestRule.onNodeWithTag("voice_speaker_labels_switch").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        assertTrue(viewModel.speakerLabelsEnabled.value)
+
+        // Settings tab exposes OCR engine card, downloadable language packs & Home Screen Shortcuts for both tools
+        composeTestRule.onNodeWithTag("nav_tab_settings").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("settings_ocr_engine_card").performScrollTo().assertExists()
+        composeTestRule.onNodeWithTag("settings_ocr_pack_eng").performScrollTo().assertExists()
+        composeTestRule.onNodeWithTag("settings_ocr_pack_amh").performScrollTo().assertExists()
+        composeTestRule.onNodeWithTag("settings_home_shortcuts_card").performScrollTo().assertExists()
+        composeTestRule.onNodeWithTag("settings_pin_ocr_shortcut_button").performScrollTo().assertExists()
+        composeTestRule.onNodeWithTag("settings_pin_voice_shortcut_button").performScrollTo().assertExists()
+    }
+
+    // 16. 100+ PAGE PDF STUDY SCAN CARD & STREAMING OUTPUT ISOLATED TO OCR BOX
+    @Test
+    fun testOcrPdfPreviewCardFastScanStreamsIntoOcrBoxIsolatedFromVoice() {
+        val pdfFile = java.io.File(app.cacheDir, "amharic_textbook_140pp.pdf").apply {
+            writeBytes("%PDF-1.4\n%%EOF".toByteArray())
+            deleteOnExit()
+        }
+        val fakeBuiltIn = object : com.example.ai.BuiltInGeminiAiClient {
+            override suspend fun transcribeAudio(audioBytes: ByteArray, mimeType: String, prompt: String): String = ""
+            override suspend fun performImageOcr(imageBytes: ByteArray, mimeType: String, prompt: String): String = ""
+            override suspend fun generateText(
+                systemInstruction: String?,
+                messages: List<Pair<String, String>>,
+                temperature: Float?
+            ): String = ""
+            override fun scanPdfDocumentStream(
+                pdfBytes: ByteArray,
+                prompt: String,
+                fastMode: Boolean
+            ): kotlinx.coroutines.flow.Flow<String> = kotlinx.coroutines.flow.flow {
+                emit("[p. 1–10] ሰላም ዓለም\n")
+                emit("[p. 11–20] ትምህርት ቤት")
+            }
+        }
+        val testRepo = com.example.data.WorkspaceRepository(
+            dao = MockDao(),
+            byokKeyManager = null,
+            builtInAiClient = fakeBuiltIn
+        )
+        viewModel.setRepositoryForTesting(testRepo)
+        viewModel.setSelectedPdfForTesting(
+            com.example.ocr.SelectedPdfDocument(
+                uri = null,
+                localFilePath = pdfFile.absolutePath,
+                displayName = "amharic_textbook_140pp.pdf",
+                pageCount = 140,
+                sizeBytes = 2_400_000L
+            )
+        )
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                MainAppScreen(viewModel = viewModel)
+            }
+        }
+
+        composeTestRule.onNodeWithTag("nav_tab_ocr").performClick()
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("ocr_pick_pdf_button").performScrollTo().assertExists()
+        composeTestRule.onNodeWithTag("ocr_pdf_preview_card").performScrollTo().assertExists()
+        composeTestRule.onNodeWithTag("ocr_pdf_mode_fast").performScrollTo().assertExists()
+        composeTestRule.onNodeWithTag("ocr_pdf_mode_verbatim").performScrollTo().assertExists()
+        composeTestRule.onNodeWithTag("ocr_pdf_range_start").performScrollTo().performTextInput("1")
+        composeTestRule.onNodeWithTag("ocr_pdf_range_end").performScrollTo().performTextInput("20")
+        composeTestRule.onNodeWithTag("ocr_scan_pdf_button").performScrollTo().performClick()
+
+        composeTestRule.waitUntil(timeoutMillis = 5_000) {
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            Thread.sleep(25)
+            !viewModel.ocrLoading.value && viewModel.ocrExtractedText.value.contains("ትምህርት ቤት")
+        }
+
+        composeTestRule.onNodeWithTag("ocr_extracted_text_field").assertTextContains("ትምህርት ቤት", substring = true)
+        assertEquals("PDF scan must not auto-translate", "", viewModel.ocrTranslationText.value)
+        assertEquals("PDF scan must not pollute Voice tab", "", viewModel.activeTranscriptionText.value)
+    }
+
+    // 17. SETTINGS GEMINI NATURAL SPEECH TTS PRESETS & PROTOCOL VALIDATION
+    @Test
+    fun testSettingsTtsVoicePresets() {
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                MainAppScreen(viewModel = viewModel)
+            }
+        }
+
+        // Settings tab: Gemini TTS toggle, voice presets & Preview button
+        composeTestRule.onNodeWithTag("nav_tab_settings").performClick()
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("settings_tts_voice_card").performScrollTo().assertExists()
+        composeTestRule.onNodeWithTag("settings_gemini_tts_switch").performScrollTo().assertExists()
+        composeTestRule.onNodeWithTag("settings_tts_voice_Zephyr").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(com.example.audio.TtsVoicePreset.ZEPHYR, viewModel.ttsVoicePreset.value)
+        composeTestRule.onNodeWithTag("settings_tts_preview_button").performScrollTo().assertExists().assertHasClickAction()
+
+        // Toggle Gemini TTS off -> Verify state updates, then toggle back on
+        composeTestRule.onNodeWithTag("settings_gemini_tts_switch").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        assertFalse(viewModel.geminiTtsEnabled.value)
+        composeTestRule.onNodeWithTag("settings_gemini_tts_switch").performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        assertTrue(viewModel.geminiTtsEnabled.value)
+
+        // Gemini 3.8 TTS REST JSON omits temperature/topK/topP/maxOutputTokens and sets AUDIO + voiceName
+        val ttsReqJson = com.example.audio.GeminiTtsRestProtocol.buildTtsRequestJson(
+            prompt = "Read aloud: ሰላም",
+            voiceName = "Puck"
+        )
+        val ttsGenConfig = org.json.JSONObject(ttsReqJson).getJSONObject("generationConfig")
+        assertEquals("AUDIO", ttsGenConfig.getJSONArray("responseModalities").getString(0))
+        assertEquals(
+            "Puck",
+            ttsGenConfig.getJSONObject("speechConfig")
+                .getJSONObject("voiceConfig")
+                .getJSONObject("prebuiltVoiceConfig")
+                .getString("voiceName")
+        )
+        assertFalse(ttsGenConfig.has("temperature"))
+        assertFalse(ttsGenConfig.has("topK"))
+        assertFalse(ttsGenConfig.has("topP"))
+        assertFalse(ttsGenConfig.has("maxOutputTokens"))
+    }
+
+    // 18. REVIEW TAB FIDEL DETAIL & FLASHCARD GEMINI PRONUNCIATION SPEAKER BUTTONS
+    @Test
+    @Config(qualifiers = "w411dp-h915dp")
+    fun testReviewFidelAndFlashcardSpeakerButtons() {
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                MainAppScreen(viewModel = viewModel)
+            }
+        }
+
+        composeTestRule.onNodeWithTag("nav_tab_review").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("fidel_glyph_ሀ").assertExists().performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("fidel_detail_card").assertExists()
+        composeTestRule.onNodeWithTag("fidel_speak_button").assertExists().assertHasClickAction()
+
+        composeTestRule.onNodeWithText("🃏 Flashcards").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("flashcard_speak_button").assertExists().assertHasClickAction()
+    }
 }
+
 
 

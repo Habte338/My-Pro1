@@ -90,6 +90,11 @@ import com.example.ui.WorkspaceViewModel
 import com.example.ui.theme.MyApplicationTheme
 import com.example.update.AppUpdateChecker
 import com.example.update.UpdatePromptState
+import com.example.audio.LiveStreamStatus
+import com.example.audio.VoiceCaptureMode
+import com.example.ui.requestPinShortcutWithFeedback
+import com.example.utils.AppShortcutTarget
+import com.example.utils.HomeShortcutManager
 import com.example.utils.PendingSharedAudioBatch
 import com.example.utils.SharedAudioInbox
 import com.google.firebase.Firebase
@@ -127,10 +132,12 @@ fun copyTextToClipboard(
 
 class MainActivity : ComponentActivity() {
     private val pendingSharedAudioFlow = MutableStateFlow<PendingSharedAudioBatch?>(null)
+    private val pendingShortcutTargetFlow = MutableStateFlow<AppShortcutTarget?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         configureAppCheck(this, intent)
+        handleIncomingShortcutIntent(intent)
         handleIncomingShareIntent(intent)
         enableEdgeToEdge()
         setContent {
@@ -147,11 +154,14 @@ class MainActivity : ComponentActivity() {
                 if (firebaseReady) Firebase.auth.currentUser?.toAuthenticatedUser() else null
             }
             val pendingSharedAudio by pendingSharedAudioFlow.collectAsStateWithLifecycle()
+            val pendingShortcutTarget by pendingShortcutTargetFlow.collectAsStateWithLifecycle()
             AppContent(
                 authUserFlow = authFlow,
                 initialAuthUser = initialUser,
                 pendingSharedAudio = pendingSharedAudio,
-                onConsumePendingSharedAudio = { pendingSharedAudioFlow.value = null }
+                onConsumePendingSharedAudio = { pendingSharedAudioFlow.value = null },
+                pendingShortcutTarget = pendingShortcutTarget,
+                onConsumePendingShortcutTarget = { pendingShortcutTargetFlow.value = null }
             )
         }
     }
@@ -159,7 +169,13 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        handleIncomingShortcutIntent(intent)
         handleIncomingShareIntent(intent)
+    }
+
+    private fun handleIncomingShortcutIntent(incomingIntent: Intent?) {
+        val target = HomeShortcutManager.consumeShortcutTarget(incomingIntent) ?: return
+        pendingShortcutTargetFlow.value = target
     }
 
     private fun handleIncomingShareIntent(incomingIntent: Intent?) {
@@ -192,7 +208,9 @@ fun AppContent(
     onCheckAppUpdate: (suspend () -> UpdatePromptState?)? = null,
     onOpenUpdateUrl: ((String) -> Unit)? = null,
     pendingSharedAudio: PendingSharedAudioBatch? = null,
-    onConsumePendingSharedAudio: () -> Unit = {}
+    onConsumePendingSharedAudio: () -> Unit = {},
+    pendingShortcutTarget: AppShortcutTarget? = null,
+    onConsumePendingShortcutTarget: () -> Unit = {}
 ) {
     val authUser by authUserFlow.collectAsStateWithLifecycle(initialValue = initialAuthUser)
     val context = LocalContext.current
@@ -266,6 +284,8 @@ fun AppContent(
                         viewModel = vm,
                         pendingSharedAudio = pendingSharedAudio,
                         onConsumePendingSharedAudio = onConsumePendingSharedAudio,
+                        pendingShortcutTarget = pendingShortcutTarget,
+                        onConsumePendingShortcutTarget = onConsumePendingShortcutTarget,
                         onSignOut = {
                             if (onCustomSignOut != null) {
                                 onCustomSignOut(vm)
@@ -379,6 +399,8 @@ fun MainAppScreen(
     viewModel: WorkspaceViewModel,
     pendingSharedAudio: PendingSharedAudioBatch? = null,
     onConsumePendingSharedAudio: () -> Unit = {},
+    pendingShortcutTarget: AppShortcutTarget? = null,
+    onConsumePendingShortcutTarget: () -> Unit = {},
     onSignOut: (() -> Unit)? = null,
     isKeyboardOpenOverride: Boolean? = null
 ) {
@@ -406,6 +428,15 @@ fun MainAppScreen(
 
     var activeTab by remember { mutableStateOf(ActiveWorkspace.TRANSCRIBE) }
     var noteTitleInput by remember { mutableStateOf("") }
+
+    LaunchedEffect(pendingShortcutTarget) {
+        val target = pendingShortcutTarget ?: return@LaunchedEffect
+        activeTab = when (target) {
+            AppShortcutTarget.OCR -> ActiveWorkspace.OCR
+            AppShortcutTarget.VOICE -> ActiveWorkspace.TRANSCRIBE
+        }
+        onConsumePendingShortcutTarget()
+    }
 
     LaunchedEffect(pendingSharedAudio?.id) {
         val sharedBatch = pendingSharedAudio
@@ -937,22 +968,150 @@ fun TranscribeWorkspace(
                             .padding(18.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        Text(
-                            text = "🎙️ Voice Recording & Upload",
-                            color = MaterialTheme.colorScheme.onSurface,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold
-                        )
+                        val voiceCaptureMode by viewModel.voiceCaptureMode.collectAsStateWithLifecycle()
+                        val liveState by viewModel.liveTranscriptionState.collectAsStateWithLifecycle()
+                        val pinVoiceCd = stringResource(R.string.shortcut_pin_voice_cd)
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "🎙️ Voice Recording & Upload",
+                                color = MaterialTheme.colorScheme.onSurface,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            OutlinedButton(
+                                onClick = { requestPinShortcutWithFeedback(context, AppShortcutTarget.VOICE) },
+                                shape = RoundedCornerShape(14.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier
+                                    .heightIn(min = 36.dp)
+                                    .semantics { contentDescription = pinVoiceCd }
+                                    .testTag("voice_pin_shortcut_button")
+                            ) {
+                                Text(
+                                    text = "📌 ${stringResource(R.string.shortcut_pin_chip)}",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1
+                                )
+                            }
+                        }
 
                         Text(
-                            text = "Record or upload audio files to transcribe with punctuation and formatting.",
+                            text = if (voiceCaptureMode == VoiceCaptureMode.LIVE) {
+                                stringResource(R.string.voice_mode_live_subtitle)
+                            } else {
+                                "Record or upload audio files to transcribe with punctuation and formatting."
+                            },
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             fontSize = 11.sp,
                             textAlign = TextAlign.Center,
                             modifier = Modifier.padding(vertical = 4.dp)
                         )
 
-                        Spacer(modifier = Modifier.height(8.dp))
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        // Standard vs Live speech transcription mode toggle
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .widthIn(max = 320.dp)
+                                .background(
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                                    RoundedCornerShape(14.dp)
+                                )
+                                .border(
+                                    BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.12f)),
+                                    RoundedCornerShape(14.dp)
+                                )
+                                .padding(3.dp)
+                                .testTag("voice_capture_mode_toggle"),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            listOf(
+                                VoiceCaptureMode.STANDARD to R.string.voice_mode_standard,
+                                VoiceCaptureMode.LIVE to R.string.voice_mode_live
+                            ).forEach { (mode, labelRes) ->
+                                val selected = voiceCaptureMode == mode
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 40.dp)
+                                        .clip(RoundedCornerShape(11.dp))
+                                        .background(
+                                            if (selected) MaterialTheme.colorScheme.primary else Color.Transparent
+                                        )
+                                        .clickable(enabled = !isRecording) {
+                                            viewModel.updateVoiceCaptureMode(mode)
+                                        }
+                                        .testTag("voice_mode_${mode.storageKey}_button"),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = if (mode == VoiceCaptureMode.LIVE) {
+                                            "● ${stringResource(labelRes)}"
+                                        } else {
+                                            stringResource(labelRes)
+                                        },
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (selected) {
+                                            MaterialTheme.colorScheme.onPrimary
+                                        } else if (isRecording) {
+                                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
+                        if (liveState.status != LiveStreamStatus.IDLE) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            val badgeText = when (liveState.status) {
+                                LiveStreamStatus.CONNECTING -> stringResource(R.string.voice_live_connecting)
+                                LiveStreamStatus.LISTENING_LIVE -> stringResource(
+                                    R.string.voice_live_listening,
+                                    liveState.transportLabel.ifBlank { "Live Stream" }
+                                )
+                                LiveStreamStatus.FINALIZING -> stringResource(R.string.voice_live_finalizing)
+                                LiveStreamStatus.ERROR -> liveState.errorMessage.orEmpty()
+                                LiveStreamStatus.IDLE -> ""
+                            }
+                            if (badgeText.isNotBlank()) {
+                                val isErr = liveState.status == LiveStreamStatus.ERROR
+                                Surface(
+                                    color = if (isErr) {
+                                        MaterialTheme.colorScheme.errorContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f)
+                                    },
+                                    shape = RoundedCornerShape(20.dp),
+                                    modifier = Modifier.testTag("voice_live_status_badge")
+                                ) {
+                                    Text(
+                                        text = badgeText,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (isErr) {
+                                            MaterialTheme.colorScheme.onErrorContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onPrimaryContainer
+                                        },
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
 
                         // Microphone pulse indicator with professional red breath feedback
                         Box(
@@ -1222,6 +1381,40 @@ fun TranscribeWorkspace(
                             }
                         }
 
+                        // Speaker labels toggle (Gemini Transcribe 1 diarization / prompt labeling)
+                        val speakerLabelsActive by viewModel.speakerLabelsEnabled.collectAsStateWithLifecycle()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 8.dp)
+                                .background(
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                                    RoundedCornerShape(14.dp)
+                                )
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = stringResource(R.string.voice_speaker_labels_title),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = stringResource(R.string.voice_speaker_labels_subtitle),
+                                    fontSize = 10.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = speakerLabelsActive,
+                                onCheckedChange = { viewModel.setSpeakerLabelsEnabled(it) },
+                                enabled = !isRecording && !transcriptionLoading,
+                                modifier = Modifier.testTag("voice_speaker_labels_switch")
+                            )
+                        }
+
                         // Transcribe Button + Cancel when active
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -1257,6 +1450,14 @@ fun TranscribeWorkspace(
                                 }
                             }
                         }
+
+                        Text(
+                            text = stringResource(R.string.voice_transcribe_engine_hint),
+                            fontSize = 10.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(top = 6.dp)
+                        )
                     }
                 }
 
@@ -1300,21 +1501,37 @@ fun TranscribeWorkspace(
                                     }
                                 }
                                 Row {
+                                    val voiceTtsSynthesizing by viewModel.ttsSynthesizing.collectAsStateWithLifecycle()
+                                    val voiceTtsPlayingKey by viewModel.ttsPlayingKey.collectAsStateWithLifecycle()
+                                    val cleanVoiceText = activeTranscription.trim()
+                                    val isThisVoicePlaying = cleanVoiceText.isNotEmpty() && voiceTtsPlayingKey == cleanVoiceText
+                                    val voiceSpeakCd = stringResource(
+                                        if (isThisVoicePlaying) R.string.tts_stop_cd else R.string.tts_speak_cd
+                                    )
                                     IconButton(
                                         onClick = { viewModel.speakPronunciation(context, activeTranscription) },
                                         modifier = Modifier
-                                            .size(32.dp)
+                                            .size(48.dp)
+                                            .semantics { contentDescription = voiceSpeakCd }
                                             .testTag("speak_transcription_button")
                                     ) {
-                                        Text("🔊", fontSize = 14.sp)
+                                        if (isThisVoicePlaying && voiceTtsSynthesizing) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        } else {
+                                            Text(if (isThisVoicePlaying) "⏹️" else "🔊", fontSize = 16.sp)
+                                        }
                                     }
                                     IconButton(
                                         onClick = {
                                             copyTextToClipboard(context, clipboardManager, "Transcription", activeTranscription)
                                         },
-                                        modifier = Modifier.size(32.dp)
+                                        modifier = Modifier.size(48.dp)
                                     ) {
-                                        Text("📋", fontSize = 14.sp)
+                                        Text("📋", fontSize = 16.sp)
                                     }
                                 }
                             }

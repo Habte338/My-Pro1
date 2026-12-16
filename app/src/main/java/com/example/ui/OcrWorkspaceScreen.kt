@@ -18,6 +18,7 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -35,11 +36,23 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.R
 import com.example.copyTextToClipboard
+import com.example.ocr.HybridOcrRouter
+import com.example.ocr.OcrEngineMode
+import com.example.ocr.OcrLanguagePack
+import com.example.ocr.PdfScanMode
+import com.example.utils.AppShortcutTarget
+import com.example.utils.ByokProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -65,9 +78,25 @@ fun OcrWorkspaceScreen(viewModel: WorkspaceViewModel) {
     val ocrProcessingStats by viewModel.ocrProcessingStats.collectAsStateWithLifecycle()
     val ocrBreakdownText by viewModel.ocrBreakdownText.collectAsStateWithLifecycle()
     val ocrBreakdownLoading by viewModel.ocrBreakdownLoading.collectAsStateWithLifecycle()
+    val ocrEngineMode by viewModel.ocrEngineMode.collectAsStateWithLifecycle()
+    val ocrLanguagePacks by viewModel.ocrLanguagePacks.collectAsStateWithLifecycle()
+    val ttsSynthesizing by viewModel.ttsSynthesizing.collectAsStateWithLifecycle()
+    val ttsPlayingKey by viewModel.ttsPlayingKey.collectAsStateWithLifecycle()
+    val selectedPdfDoc by viewModel.selectedPdfDocument.collectAsStateWithLifecycle()
+    val pdfScanMode by viewModel.pdfScanMode.collectAsStateWithLifecycle()
+    val pdfPageRangeStart by viewModel.pdfPageRangeStart.collectAsStateWithLifecycle()
+    val pdfPageRangeEnd by viewModel.pdfPageRangeEnd.collectAsStateWithLifecycle()
+    val pdfInspectLoading by viewModel.pdfInspectLoading.collectAsStateWithLifecycle()
+    val byokKeys by viewModel.byokKeys.collectAsStateWithLifecycle()
+    val hasGeminiByokKey = remember(byokKeys) {
+        byokKeys.any { it.provider == ByokProvider.GEMINI }
+    }
 
     var noteTitleInput by remember { mutableStateOf("") }
     var activeCameraUri by remember { mutableStateOf<Uri?>(null) }
+    var showEngineSheet by remember { mutableStateOf(false) }
+    var isRescanSheetFlow by remember { mutableStateOf(false) }
+    var showEngineInfoDialog by remember { mutableStateOf(false) }
 
     val cameraLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture()
@@ -158,6 +187,14 @@ fun OcrWorkspaceScreen(viewModel: WorkspaceViewModel) {
         }
     }
 
+    val pdfPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.selectPdfDocument(context, uri)
+        }
+    }
+
     // Non-blocking async image preview decode off the UI thread
     val previewBitmap by produceState<Bitmap?>(initialValue = null, selectedOcrUri) {
         value = withContext(Dispatchers.IO) {
@@ -190,7 +227,36 @@ fun OcrWorkspaceScreen(viewModel: WorkspaceViewModel) {
             shape = RoundedCornerShape(24.dp)
         ) {
             Column(modifier = Modifier.padding(16.dp)) {
-                Text("📷 Optical Character Recognition (OCR) Desk", fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                val pinOcrCd = stringResource(R.string.shortcut_pin_ocr_cd)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "📷 Optical Character Recognition (OCR) Desk",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    OutlinedButton(
+                        onClick = { requestPinShortcutWithFeedback(context, AppShortcutTarget.OCR) },
+                        shape = RoundedCornerShape(14.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier
+                            .heightIn(min = 36.dp)
+                            .semantics { contentDescription = pinOcrCd }
+                            .testTag("ocr_pin_shortcut_button")
+                    ) {
+                        Text(
+                            text = "📌 ${stringResource(R.string.shortcut_pin_chip)}",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                    }
+                }
                 Text(
                     "Fast native-script text extraction for Amharic, Tigrinya, Oromo, and Somali. Images are auto-resized for speed; translation runs only when you click Translate.",
                     fontSize = 11.sp,
@@ -250,67 +316,168 @@ fun OcrWorkspaceScreen(viewModel: WorkspaceViewModel) {
                     }
                 }
 
+                Spacer(modifier = Modifier.height(10.dp))
+
+                OcrEngineSelectorRow(
+                    selectedMode = ocrEngineMode,
+                    onOpenPicker = {
+                        isRescanSheetFlow = false
+                        showEngineSheet = true
+                    },
+                    onOpenInfo = { showEngineInfoDialog = true },
+                    rowTestTag = "ocr_engine_selector_row",
+                    infoTestTag = "ocr_engine_info_button"
+                )
+
+                val amhDownloaded = ocrLanguagePacks.any { it.pack == OcrLanguagePack.AMHARIC && it.isDownloaded }
+                val engDownloaded = ocrLanguagePacks.any { it.pack == OcrLanguagePack.ENGLISH && it.isDownloaded }
+                val missingTesseractPack = when {
+                    HybridOcrRouter.isEthiopicHint(sourceLang) -> !amhDownloaded
+                    HybridOcrRouter.isLatinHint(sourceLang) -> !engDownloaded
+                    else -> !amhDownloaded && !engDownloaded
+                }
+                if (ocrEngineMode == OcrEngineMode.ML_KIT && HybridOcrRouter.isEthiopicHint(sourceLang)) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("ocr_mlkit_ethiopic_warning")
+                    ) {
+                        Text(
+                            text = stringResource(R.string.ocr_mlkit_ethiopic_warning),
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                        )
+                    }
+                } else if (ocrEngineMode == OcrEngineMode.TESSERACT && missingTesseractPack) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable {
+                                isRescanSheetFlow = false
+                                showEngineSheet = true
+                            }
+                            .testTag("ocr_tesseract_pack_hint")
+                    ) {
+                        Text(
+                            text = stringResource(R.string.ocr_tesseract_pack_missing_hint),
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                        )
+                    }
+                }
+
                 Spacer(modifier = Modifier.height(12.dp))
 
-                // Picker and Camera launch buttons
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Button(
-                        onClick = { launchCameraFlow() },
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(42.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 4.dp)
+                // Picker and Camera launch buttons (2 clean rows with >= 48dp touch targets)
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Text("📸 Camera", fontSize = 10.sp, maxLines = 1)
+                        Button(
+                            onClick = { launchCameraFlow() },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("ocr_camera_button"),
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp)
+                        ) {
+                            Text("📸 Camera", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+
+                        Button(
+                            onClick = {
+                                try {
+                                    singleImageLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                } catch (_: Exception) {
+                                    genericImagePickerLauncher.launch("image/*")
+                                }
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("ocr_gallery_button"),
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp)
+                        ) {
+                            Text("🏞️ Gallery", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+
+                        FilledTonalButton(
+                            onClick = {
+                                try {
+                                    pdfPickerLauncher.launch(arrayOf("application/pdf"))
+                                } catch (_: Exception) {
+                                    Toast.makeText(context, "Unable to open PDF picker.", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            modifier = Modifier
+                                .weight(1.1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("ocr_pick_pdf_button"),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp)
+                        ) {
+                            Text(
+                                text = stringResource(R.string.ocr_pdf_button),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
 
-                    Button(
-                        onClick = {
-                            try {
-                                singleImageLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                            } catch (_: Exception) {
-                                genericImagePickerLauncher.launch("image/*")
-                            }
-                        },
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(42.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary),
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 4.dp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text("🏞️ Gallery", fontSize = 10.sp, maxLines = 1)
-                    }
+                        FilledTonalButton(
+                            onClick = { viewModel.loadSampleOcrDocument(context) },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("ocr_sample_doc_button"),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp)
+                        ) {
+                            Text("📄 Sample Doc", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
 
-                    FilledTonalButton(
-                        onClick = { viewModel.loadSampleOcrDocument(context) },
-                        modifier = Modifier
-                            .weight(1.1f)
-                            .height(42.dp)
-                            .testTag("ocr_sample_doc_button"),
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 4.dp)
-                    ) {
-                        Text("📄 Sample Doc", fontSize = 10.sp, maxLines = 1)
-                    }
-
-                    OutlinedButton(
-                        onClick = {
-                            try {
-                                batchImagesLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                            } catch (_: Exception) {
-                                genericImagePickerLauncher.launch("image/*")
-                            }
-                        },
-                        modifier = Modifier
-                            .weight(0.9f)
-                            .height(42.dp),
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 4.dp)
-                    ) {
-                        Text("📚 Batch", fontSize = 10.sp, maxLines = 1)
+                        OutlinedButton(
+                            onClick = {
+                                try {
+                                    batchImagesLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                } catch (_: Exception) {
+                                    genericImagePickerLauncher.launch("image/*")
+                                }
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("ocr_batch_button"),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp)
+                        ) {
+                            Text("📚 Batch Images", fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
                     }
                 }
 
@@ -418,6 +585,219 @@ fun OcrWorkspaceScreen(viewModel: WorkspaceViewModel) {
                                         shape = RoundedCornerShape(12.dp)
                                     ) {
                                         Text("Cancel", fontSize = 11.sp, color = Color(0xFFEF4444), fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Selected 100+ page PDF inspecting / preview and Scan Card
+                if (pdfInspectLoading) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("ocr_pdf_loading_card"),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)),
+                        shape = RoundedCornerShape(16.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Text("Inspecting PDF pages...", fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
+
+                selectedPdfDoc?.let { pdfDoc ->
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("ocr_pdf_preview_card"),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)),
+                        shape = RoundedCornerShape(16.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "📑 ${pdfDoc.displayName}",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${stringResource(R.string.ocr_pdf_card_title)} • ${pdfDoc.formattedSummary()}",
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                TextButton(
+                                    onClick = { viewModel.clearSelectedPdfDocument() },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("ocr_pdf_remove_button")
+                                ) {
+                                    Text("✕ Remove", fontSize = 11.sp, color = MaterialTheme.colorScheme.error)
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                FilterChip(
+                                    selected = pdfScanMode == PdfScanMode.FAST_STUDY_SCAN,
+                                    onClick = { viewModel.updatePdfScanMode(PdfScanMode.FAST_STUDY_SCAN) },
+                                    label = {
+                                        Text(
+                                            text = stringResource(R.string.ocr_pdf_fast_mode),
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("ocr_pdf_mode_fast"),
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                                FilterChip(
+                                    selected = pdfScanMode == PdfScanMode.VERBATIM,
+                                    onClick = { viewModel.updatePdfScanMode(PdfScanMode.VERBATIM) },
+                                    label = {
+                                        Text(
+                                            text = stringResource(R.string.ocr_pdf_verbatim_mode),
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("ocr_pdf_mode_verbatim"),
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedTextField(
+                                    value = pdfPageRangeStart,
+                                    onValueChange = { viewModel.updatePdfPageRange(it, pdfPageRangeEnd) },
+                                    label = { Text(stringResource(R.string.ocr_pdf_range_start_hint), fontSize = 10.sp) },
+                                    placeholder = { Text("1", fontSize = 11.sp) },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    singleLine = true,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("ocr_pdf_range_start"),
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                                OutlinedTextField(
+                                    value = pdfPageRangeEnd,
+                                    onValueChange = { viewModel.updatePdfPageRange(pdfPageRangeStart, it) },
+                                    label = { Text(stringResource(R.string.ocr_pdf_range_end_hint), fontSize = 10.sp) },
+                                    placeholder = { Text("${pdfDoc.pageCount}", fontSize = 11.sp) },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    singleLine = true,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("ocr_pdf_range_end"),
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                            }
+
+                            if (pdfDoc.requiresFilesApiForFullScan() && !hasGeminiByokKey) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("ocr_pdf_large_hint")
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.ocr_pdf_large_hint),
+                                        fontSize = 10.sp,
+                                        lineHeight = 14.sp,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                    )
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = { viewModel.triggerPdfScan(context) },
+                                    enabled = !ocrLoading,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("ocr_scan_pdf_button"),
+                                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    if (ocrLoading) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            color = MaterialTheme.colorScheme.onPrimary,
+                                            strokeWidth = 2.dp
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = stringResource(R.string.ocr_pdf_scanning_label),
+                                            fontSize = 12.sp,
+                                            color = MaterialTheme.colorScheme.onPrimary
+                                        )
+                                    } else {
+                                        Text(
+                                            text = "⚡ ${stringResource(R.string.ocr_pdf_scan_button)} (${pdfDoc.pageCount} pp)",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.onPrimary
+                                        )
+                                    }
+                                }
+
+                                if (ocrLoading) {
+                                    OutlinedButton(
+                                        onClick = { viewModel.cancelActiveProcessing() },
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("ocr_pdf_cancel_button"),
+                                        shape = RoundedCornerShape(12.dp)
+                                    ) {
+                                        Text(
+                                            text = "Cancel",
+                                            fontSize = 11.sp,
+                                            color = MaterialTheme.colorScheme.error,
+                                            fontWeight = FontWeight.Bold
+                                        )
                                     }
                                 }
                             }
@@ -569,13 +949,27 @@ fun OcrWorkspaceScreen(viewModel: WorkspaceViewModel) {
                         }
 
                         Row {
+                            val ocrClean = ocrExtractedText.trim()
+                            val isThisOcrPlaying = ocrClean.isNotEmpty() && ttsPlayingKey == ocrClean
+                            val speakCd = stringResource(
+                                if (isThisOcrPlaying) R.string.tts_stop_cd else R.string.tts_speak_cd
+                            )
                             IconButton(
                                 onClick = { viewModel.speakPronunciation(context, ocrExtractedText) },
                                 modifier = Modifier
-                                    .size(32.dp)
+                                    .size(48.dp)
+                                    .semantics { contentDescription = speakCd }
                                     .testTag("ocr_speak_button")
                             ) {
-                                Text("🔊", fontSize = 14.sp)
+                                if (isThisOcrPlaying && ttsSynthesizing) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                } else {
+                                    Text(if (isThisOcrPlaying) "⏹️" else "🔊", fontSize = 16.sp)
+                                }
                             }
                             IconButton(
                                 onClick = {
@@ -586,9 +980,9 @@ fun OcrWorkspaceScreen(viewModel: WorkspaceViewModel) {
                                         ocrExtractedText
                                     )
                                 },
-                                modifier = Modifier.size(32.dp)
+                                modifier = Modifier.size(48.dp)
                             ) {
-                                Text("📋", fontSize = 14.sp)
+                                Text("📋", fontSize = 16.sp)
                             }
                         }
                     }
@@ -617,6 +1011,31 @@ fun OcrWorkspaceScreen(viewModel: WorkspaceViewModel) {
                     }
 
                     Spacer(modifier = Modifier.height(8.dp))
+
+                    if (selectedOcrUri != null) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.Start
+                        ) {
+                            TextButton(
+                                onClick = {
+                                    isRescanSheetFlow = true
+                                    showEngineSheet = true
+                                },
+                                enabled = !ocrLoading,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier
+                                    .heightIn(min = 40.dp)
+                                    .testTag("ocr_rescan_change_engine_button")
+                            ) {
+                                Text(
+                                    text = "🔄 ${stringResource(R.string.ocr_rescan_change_engine)}",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -809,5 +1228,32 @@ fun OcrWorkspaceScreen(viewModel: WorkspaceViewModel) {
                 }
             }
         }
+    }
+
+    if (showEngineSheet) {
+        OcrEnginePickerBottomSheet(
+            selectedMode = ocrEngineMode,
+            languagePacks = ocrLanguagePacks,
+            onSelectMode = { chosen ->
+                val shouldRescan = isRescanSheetFlow && selectedOcrUri != null
+                viewModel.updateOcrEngineMode(chosen)
+                showEngineSheet = false
+                isRescanSheetFlow = false
+                if (shouldRescan) {
+                    viewModel.triggerImageOcr(context)
+                }
+            },
+            onDownloadPack = { pack -> viewModel.downloadOcrLanguagePack(pack) },
+            onDeletePack = { pack -> viewModel.deleteOcrLanguagePack(pack) },
+            onDismiss = {
+                showEngineSheet = false
+                isRescanSheetFlow = false
+            },
+            isRescanFlow = isRescanSheetFlow
+        )
+    }
+
+    if (showEngineInfoDialog) {
+        OcrEngineInfoDialog(onDismiss = { showEngineInfoDialog = false })
     }
 }

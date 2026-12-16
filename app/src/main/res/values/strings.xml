@@ -13,4 +13,76 @@
     <string name="auth_pending_shared_audio_single">1 shared voice note is ready to transcribe right after sign-in.</string>
     <string name="auth_pending_shared_audio_multiple">%1$d shared voice notes are ready to transcribe right after sign-in.</string>
     <string name="share_audio_unreadable_error">Could not read the shared voice note. Try sharing as an audio file again.</string>
+
+    <!-- Hybrid OCR & Offline Language Packs -->
+    <string name="ocr_engine_section_title">Text recognition</string>
+    <string name="ocr_engine_info_description">About text recognition engines</string>
+    <string name="ocr_engine_info_title">Text recognition</string>
+    <string name="ocr_engine_info_body">Online Gemini provides the highest accuracy for Amharic (Ge\'ez), Tigrinya, handwriting, and uneven lighting.\n\nTesseract reads printed Amharic, English, and 100+ scripts completely offline after a one-time language download.\n\nML Kit reads Latin-script text (such as English, Oromo, or Somali) fast on-device, but does not support Amharic Ge\'ez script.\n\nAutomatic always uses Online Gemini first when connected, and automatically falls back to Tesseract or ML Kit when offline.</string>
+    <string name="ocr_engine_automatic">Automatic</string>
+    <string name="ocr_engine_automatic_subtitle">Always uses Gemini online; falls back to offline engines</string>
+    <string name="ocr_engine_online_gemini">Online Gemini</string>
+    <string name="ocr_engine_online_gemini_subtitle">Best accuracy for Amharic, handwriting &amp; complex pages</string>
+    <string name="ocr_engine_tesseract">Tesseract</string>
+    <string name="ocr_engine_tesseract_subtitle">Offline OCR for Amharic &amp; English via one-time download</string>
+    <string name="ocr_engine_ml_kit">ML Kit</string>
+    <string name="ocr_engine_ml_kit_subtitle">Fast offline Latin/English only (no Amharic script)</string>
+    <string name="ocr_language_data_title">Language data (Offline Tesseract)</string>
+    <string name="ocr_rescan_change_engine">Change engine &amp; rescan</string>
+    <string name="ocr_mlkit_ethiopic_warning">ML Kit does not read Amharic or Tigrinya (Ge\'ez) script. Switch to Automatic, Online Gemini, or Tesseract for accurate results.</string>
+    <string name="ocr_tesseract_pack_missing_hint">Download the Amharic or English offline data pack below to scan with Tesseract.</string>
+    <string name="ocr_pack_download">Download</string>
+    <string name="ocr_pack_delete">Delete</string>
+    <string name="ocr_pack_not_downloaded">Not downloaded — %1$s</string>
+    <string name="ocr_pack_downloaded">Downloaded — %1$s</string>
+    <string name="ocr_pack_downloading">Downloading…</string>
+    <string name="ocr_pack_downloading_pct">Downloading… %1$d%%</string>
+
+    <!-- Voice Capture Modes & Gemini Transcribe Controls -->
+    <string name="voice_mode_standard">Standard</string>
+    <string name="voice_mode_live">Live</string>
+    <string name="voice_mode_live_subtitle">Stream speech text in real time while saving a local recording.</string>
+    <string name="voice_speaker_labels_title">Speaker labels</string>
+    <string name="voice_speaker_labels_subtitle">Separate multiple voices (best under 15 min)</string>
+    <string name="voice_live_connecting">Connecting live stream…</string>
+    <string name="voice_live_listening">Live • %1$s</string>
+    <string name="voice_live_finalizing">Finalizing recording…</string>
+    <string name="voice_transcribe_engine_hint">Uses Gemini Transcribe 1 with automatic long-audio support and fallback.</string>
+
+    <!-- Pinned Home Screen Shortcuts -->
+    <string name="shortcuts_card_title">Home Screen Shortcuts</string>
+    <string name="shortcuts_card_subtitle">Pin one-tap shortcuts on your Android home screen to jump straight into scanning or recording.</string>
+    <string name="shortcut_ocr_short_label">Text scan</string>
+    <string name="shortcut_ocr_long_label">Text scan (OCR)</string>
+    <string name="shortcut_ocr_description">Opens Abyssinia Study straight on the OCR scanner tab.</string>
+    <string name="shortcut_voice_short_label">Voice note</string>
+    <string name="shortcut_voice_long_label">Voice transcribe</string>
+    <string name="shortcut_voice_description">Opens Abyssinia Study straight on the Voice recorder tab.</string>
+    <string name="shortcut_pin_button">Add</string>
+    <string name="shortcut_pin_chip">Pin</string>
+    <string name="shortcut_pin_ocr_cd">Pin OCR scanner to home screen</string>
+    <string name="shortcut_pin_voice_cd">Pin voice recorder to home screen</string>
+    <string name="shortcut_pin_requested">%1$s shortcut ready — confirm on your home screen prompt.</string>
+    <string name="shortcut_pin_unsupported">Your current launcher does not support pinned home-screen shortcuts.</string>
+
+    <!-- Gemini Natural Speech TTS Pronunciation -->
+    <string name="tts_section_title">Natural Speech &amp; Pronunciation</string>
+    <string name="tts_enable_title">Gemini Natural Speech</string>
+    <string name="tts_enable_subtitle">Authentic Amharic, Ge\'ez &amp; English audio via Gemini TTS; auto-falls back to device voice offline.</string>
+    <string name="tts_voice_preset_label">Voice Style Preset</string>
+    <string name="tts_preview_voice_button">Preview Voice</string>
+    <string name="tts_preview_sample_text">ሰላም! Welcome to Abyssinia Study.</string>
+    <string name="tts_speak_cd">Pronounce text</string>
+    <string name="tts_stop_cd">Stop pronunciation</string>
+
+    <!-- 100+ Page PDF & Document Study Scanning -->
+    <string name="ocr_pdf_button">📑 PDF / Doc</string>
+    <string name="ocr_pdf_card_title">PDF Study Document Ready</string>
+    <string name="ocr_pdf_scan_button">Scan PDF</string>
+    <string name="ocr_pdf_scanning_label">Scanning PDF…</string>
+    <string name="ocr_pdf_fast_mode">Fast Scan (100+ pages)</string>
+    <string name="ocr_pdf_verbatim_mode">Verbatim Script</string>
+    <string name="ocr_pdf_range_start_hint">From p.</string>
+    <string name="ocr_pdf_range_end_hint">To p.</string>
+    <string name="ocr_pdf_large_hint">Over 18 MB: pick a custom page range (up to 25 pages) or add a Gemini BYOK key in Settings for 50 MB / 1,000-page Files API scanning.</string>
 </resources>

@@ -4,6 +4,7 @@ import android.content.Intent
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -26,7 +27,9 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
 import com.example.R
+import com.example.audio.TtsVoicePreset
 import com.example.data.cloud.CloudSyncUiState
+import com.example.utils.AppShortcutTarget
 import com.example.utils.ByokProvider
 
 @Composable
@@ -51,6 +54,16 @@ fun SettingsWorkspaceScreen(
     val byokKeys by viewModel.byokKeys.collectAsStateWithLifecycle()
     val isByokValidating by viewModel.isByokValidating.collectAsStateWithLifecycle()
     val byokFeedback by viewModel.byokFeedbackMessage.collectAsStateWithLifecycle()
+    val ocrEngineMode by viewModel.ocrEngineMode.collectAsStateWithLifecycle()
+    val ocrLanguagePacks by viewModel.ocrLanguagePacks.collectAsStateWithLifecycle()
+    val speakerLabelsEnabled by viewModel.speakerLabelsEnabled.collectAsStateWithLifecycle()
+    val ttsVoicePreset by viewModel.ttsVoicePreset.collectAsStateWithLifecycle()
+    val geminiTtsEnabled by viewModel.geminiTtsEnabled.collectAsStateWithLifecycle()
+    val ttsSynthesizing by viewModel.ttsSynthesizing.collectAsStateWithLifecycle()
+    val ttsPlayingKey by viewModel.ttsPlayingKey.collectAsStateWithLifecycle()
+
+    var showOcrEngineSheet by remember { mutableStateOf(false) }
+    var showOcrEngineInfoDialog by remember { mutableStateOf(false) }
 
     var selectedProvider by remember { mutableStateOf(ByokProvider.GEMINI) }
     var byokNickname by remember { mutableStateOf("") }
@@ -782,6 +795,261 @@ fun SettingsWorkspaceScreen(
             }
         }
 
+        // Section: Text Recognition (OCR) & Offline Language Packs
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("settings_ocr_engine_card"),
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.1f))
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "📷 ${stringResource(R.string.ocr_engine_section_title)}",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+
+                OcrEngineSelectorRow(
+                    selectedMode = ocrEngineMode,
+                    onOpenPicker = { showOcrEngineSheet = true },
+                    onOpenInfo = { showOcrEngineInfoDialog = true },
+                    rowTestTag = "settings_ocr_engine_selector_row",
+                    infoTestTag = "settings_ocr_engine_info_button"
+                )
+
+                OcrLanguageDataList(
+                    languagePacks = ocrLanguagePacks,
+                    onDownloadPack = { pack -> viewModel.downloadOcrLanguagePack(pack) },
+                    onDeletePack = { pack -> viewModel.deleteOcrLanguagePack(pack) },
+                    tagPrefix = "settings_ocr_pack"
+                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.1f))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.voice_speaker_labels_title),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = stringResource(R.string.voice_speaker_labels_subtitle),
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = speakerLabelsEnabled,
+                        onCheckedChange = { viewModel.setSpeakerLabelsEnabled(it) },
+                        modifier = Modifier.testTag("settings_speaker_labels_switch")
+                    )
+                }
+            }
+        }
+
+        // Section: Gemini Natural Speech TTS Pronunciation
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("settings_tts_voice_card"),
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.1f))
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "🔊 ${stringResource(R.string.tts_section_title)}",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.tts_enable_title),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = stringResource(R.string.tts_enable_subtitle),
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = geminiTtsEnabled,
+                        onCheckedChange = { viewModel.setGeminiTtsEnabled(it) },
+                        modifier = Modifier.testTag("settings_gemini_tts_switch")
+                    )
+                }
+
+                Text(
+                    text = stringResource(R.string.tts_voice_preset_label),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    TtsVoicePreset.entries.forEach { preset ->
+                        FilterChip(
+                            selected = ttsVoicePreset == preset,
+                            onClick = { viewModel.updateTtsVoicePreset(preset) },
+                            label = {
+                                Text(
+                                    text = "${preset.displayLabel} • ${preset.toneDescription}",
+                                    fontSize = 11.sp
+                                )
+                            },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("settings_tts_voice_${preset.voiceName}"),
+                            shape = RoundedCornerShape(10.dp)
+                        )
+                    }
+                }
+
+                val isPreviewActive = ttsPlayingKey == stringResource(R.string.tts_preview_sample_text).trim()
+                FilledTonalButton(
+                    onClick = { viewModel.previewTtsVoice(context, ttsVoicePreset) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("settings_tts_preview_button"),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    if (ttsSynthesizing && isPreviewActive) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(modifier = Modifier.width(8.dp))
+                    }
+                    Text(
+                        text = if (isPreviewActive && !ttsSynthesizing) {
+                            "⏹️ ${stringResource(R.string.tts_stop_cd)}"
+                        } else {
+                            "🔊 ${stringResource(R.string.tts_preview_voice_button)} (${ttsVoicePreset.displayLabel})"
+                        },
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+
+        // Section: Home Screen Shortcuts
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("settings_home_shortcuts_card"),
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.1f))
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "📌 ${stringResource(R.string.shortcuts_card_title)}",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = stringResource(R.string.shortcuts_card_subtitle),
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.shortcut_ocr_long_label),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = stringResource(R.string.shortcut_ocr_description),
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    OutlinedButton(
+                        onClick = { requestPinShortcutWithFeedback(context, AppShortcutTarget.OCR) },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("settings_pin_ocr_shortcut_button")
+                    ) {
+                        Text(stringResource(R.string.shortcut_pin_button), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.shortcut_voice_long_label),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = stringResource(R.string.shortcut_voice_description),
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    OutlinedButton(
+                        onClick = { requestPinShortcutWithFeedback(context, AppShortcutTarget.VOICE) },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("settings_pin_voice_shortcut_button")
+                    ) {
+                        Text(stringResource(R.string.shortcut_pin_button), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
         // Section: About App
         Card(
             modifier = Modifier
@@ -811,6 +1079,24 @@ fun SettingsWorkspaceScreen(
                 Text("Designed for Ethiopian language research, Ge'ez transcription, and digital study preservation.", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
+    }
+
+    if (showOcrEngineSheet) {
+        OcrEnginePickerBottomSheet(
+            selectedMode = ocrEngineMode,
+            languagePacks = ocrLanguagePacks,
+            onSelectMode = { chosen ->
+                viewModel.updateOcrEngineMode(chosen)
+                showOcrEngineSheet = false
+            },
+            onDownloadPack = { pack -> viewModel.downloadOcrLanguagePack(pack) },
+            onDeletePack = { pack -> viewModel.deleteOcrLanguagePack(pack) },
+            onDismiss = { showOcrEngineSheet = false }
+        )
+    }
+
+    if (showOcrEngineInfoDialog) {
+        OcrEngineInfoDialog(onDismiss = { showOcrEngineInfoDialog = false })
     }
 
     // Plaintext Export Security Warning Dialog

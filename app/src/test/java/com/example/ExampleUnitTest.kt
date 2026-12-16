@@ -1360,6 +1360,478 @@ class ExampleUnitTest {
             opusFile.delete()
         }
     }
+
+    @Test
+    fun testRepositoryPrefersGeminiTranscribe1WithSpeakerLabelsAndFallsBackCleanly() = runBlocking {
+        val activeConfigSource = object : com.example.utils.ByokConfigSource {
+            override fun getActiveDecryptedConfig(): com.example.utils.DecryptedByokConfig =
+                com.example.utils.DecryptedByokConfig(
+                    id = "byok_gemini",
+                    provider = com.example.utils.ByokProvider.GEMINI,
+                    nickname = "Gemini Key",
+                    modelId = "gemini-3.5-flash",
+                    apiKey = "AIzaTestTranscribeKey1234"
+                )
+        }
+
+        var capturedSpeakerFlag = false
+        var failTranscribe1 = false
+        val fakeByok = object : com.example.data.api.ByokNetworkClient {
+            override suspend fun validateKey(
+                provider: com.example.utils.ByokProvider,
+                apiKey: String,
+                modelId: String
+            ): com.example.data.api.KeyValidationResult = com.example.data.api.KeyValidationResult.Valid
+
+            override suspend fun generateText(
+                config: com.example.utils.DecryptedByokConfig,
+                systemInstruction: String?,
+                messages: List<Pair<String, String>>
+            ): String = ""
+
+            override suspend fun performImageOcr(
+                config: com.example.utils.DecryptedByokConfig,
+                base64Image: String,
+                mimeType: String,
+                prompt: String
+            ): String = "{}"
+
+            override suspend fun transcribeAudioFile(
+                config: com.example.utils.DecryptedByokConfig,
+                audioFile: java.io.File,
+                mimeType: String,
+                prompt: String,
+                speakerLabels: Boolean,
+                onProgress: ((String) -> Unit)?
+            ): Pair<String, String>? {
+                capturedSpeakerFlag = speakerLabels
+                if (failTranscribe1) {
+                    throw com.example.data.api.TransientByokException("HTTP 503 busy", httpCode = 503)
+                }
+                return "Speaker 1: ሰላም\nSpeaker 2: ደህና ነህ?" to "Gemini Transcribe 1"
+            }
+
+            override suspend fun transcribeAudio(
+                config: com.example.utils.DecryptedByokConfig,
+                audioBytes: ByteArray,
+                mimeType: String,
+                prompt: String
+            ): String {
+                throw com.example.data.api.TransientByokException("HTTP 503 busy", httpCode = 503)
+            }
+        }
+
+        var capturedFallbackPrompt = ""
+        val fakeBuiltIn = object : com.example.ai.BuiltInGeminiAiClient {
+            override suspend fun transcribeAudio(audioBytes: ByteArray, mimeType: String, prompt: String): String {
+                capturedFallbackPrompt = prompt
+                return """{"originalLanguage":"Amharic","transcription":"Speaker 1: ሰላም"}"""
+            }
+            override suspend fun performImageOcr(imageBytes: ByteArray, mimeType: String, prompt: String): String = ""
+            override suspend fun generateText(
+                systemInstruction: String?,
+                messages: List<Pair<String, String>>,
+                temperature: Float?
+            ): String = ""
+        }
+
+        val repo = WorkspaceRepository(
+            dao = MockDao(),
+            byokKeyManager = activeConfigSource,
+            providerAdapter = fakeByok,
+            builtInAiClient = fakeBuiltIn
+        )
+        val audioFile = java.io.File.createTempFile("diarize_test", ".m4a")
+        try {
+            audioFile.writeBytes(byteArrayOf(1, 2, 3, 4, 5, 6))
+
+            // 1. Primary path picks Gemini Transcribe 1 with speakerLabels = true
+            val primary = repo.transcribeAndDetectAudio(audioFile, "Amharic", speakerLabels = true)
+            assertNull(primary.error)
+            assertTrue("Expected speakerLabels=true to reach Gemini Transcribe 1", capturedSpeakerFlag)
+            assertEquals("Gemini Transcribe 1", primary.engineUsed)
+            assertTrue(primary.transcription.contains("Speaker 1: ሰላም"))
+            assertTrue(primary.transcription.contains("Speaker 2: ደህና ነህ?"))
+
+            // 2. Transient 503 on Gemini Transcribe 1 falls back cleanly with speaker-label prompt guidance
+            failTranscribe1 = true
+            val fallback = repo.transcribeAndDetectAudio(audioFile, "Amharic", speakerLabels = true)
+            assertNull(fallback.error)
+            assertTrue(
+                "Fallback prompt must request Speaker labels when toggled on",
+                capturedFallbackPrompt.contains("Speaker 1:", ignoreCase = true)
+            )
+            assertEquals("Speaker 1: ሰላም", fallback.transcription)
+        } finally {
+            audioFile.delete()
+        }
+    }
+
+    @Test
+    fun testHybridOcrRouterOnlineOnlyAndMlKitGeEzAdvisory() = runBlocking {
+        val dummyFile = java.io.File.createTempFile("ocr_route", ".jpg")
+        try {
+            dummyFile.writeBytes(byteArrayOf(1, 2, 3))
+            val fakeRunner = object : com.example.ocr.LocalOcrRunner {
+                override suspend fun recognizeWithTesseract(imageFile: java.io.File, dataPath: String, languages: String): String = "ሰላም"
+                override suspend fun recognizeWithMlKit(imageFile: java.io.File): String = ""
+            }
+
+            val onlineOnlyOffline = com.example.ocr.HybridOcrRouter.execute(
+                imageFile = dummyFile,
+                sourceLangHint = "Amharic (አማርኛ)",
+                engineMode = com.example.ocr.OcrEngineMode.ONLINE_GEMINI,
+                isOfflineMode = true,
+                packManager = null,
+                localRunner = fakeRunner,
+                onlineGeminiScan = { com.example.data.OcrResult(transcription = "should not run") }
+            )
+            assertNotNull(onlineOnlyOffline.error)
+            assertTrue(onlineOnlyOffline.error!!.contains("Offline mode", ignoreCase = true))
+
+            val mlKitAmharic = com.example.ocr.HybridOcrRouter.execute(
+                imageFile = dummyFile,
+                sourceLangHint = "Amharic (አማርኛ)",
+                engineMode = com.example.ocr.OcrEngineMode.ML_KIT,
+                isOfflineMode = true,
+                packManager = null,
+                localRunner = fakeRunner,
+                onlineGeminiScan = { com.example.data.OcrResult() }
+            )
+            assertNotNull(mlKitAmharic.error)
+            assertTrue(mlKitAmharic.error!!.contains("Amharic", ignoreCase = true))
+
+            val autoOnlineFirst = com.example.ocr.HybridOcrRouter.execute(
+                imageFile = dummyFile,
+                sourceLangHint = "Amharic (አማርኛ)",
+                engineMode = com.example.ocr.OcrEngineMode.AUTOMATIC,
+                isOfflineMode = false,
+                packManager = null,
+                localRunner = fakeRunner,
+                onlineGeminiScan = { com.example.data.OcrResult(originalLanguage = "Amharic", transcription = "የአማርኛ ጽሑፍ") }
+            )
+            assertNull(autoOnlineFirst.error)
+            assertEquals("Online Gemini", autoOnlineFirst.engineUsed)
+            assertEquals("የአማርኛ ጽሑፍ", autoOnlineFirst.transcription)
+        } finally {
+            dummyFile.delete()
+        }
+    }
+
+    @Test
+    fun testLiveProtocolPcmAmplitudeAndWavWrapping() {
+        // Little-endian PCM samples: 0, +12000, -18500
+        val pcm = byteArrayOf(
+            0x00, 0x00,
+            (12000 and 0xFF).toByte(), ((12000 shr 8) and 0xFF).toByte(),
+            (-18500 and 0xFF).toByte(), ((-18500 shr 8) and 0xFF).toByte()
+        )
+        assertEquals(18500, com.example.audio.GeminiTranscribeLiveProtocol.computePcmPeakAmplitude(pcm, pcm.size))
+
+        val wav = java.io.File.createTempFile("live_wrap", ".wav")
+        try {
+            com.example.audio.GeminiTranscribeLiveProtocol.wrapPcmAsWavFile(pcm, wav)
+            val bytes = wav.readBytes()
+            assertEquals(44 + pcm.size, bytes.size)
+            assertEquals("RIFF", String(bytes, 0, 4, Charsets.US_ASCII))
+            assertEquals("WAVE", String(bytes, 8, 4, Charsets.US_ASCII))
+            assertEquals("data", String(bytes, 36, 4, Charsets.US_ASCII))
+        } finally {
+            wav.delete()
+        }
+    }
+
+    @Test
+    fun testGeminiSpeechWavNormalizerAndCache() {
+        // 1. Raw PCM L16 gets valid 44-byte RIFF/WAVE header; pre-wrapped WAV stays unchanged
+        val rawPcm = ByteArray(100) { (it % 64).toByte() }
+        val wrapped = com.example.audio.WavAudioNormalizer.ensurePlayableWav(rawPcm, "audio/L16;rate=24000")
+        assertEquals(144, wrapped.size)
+        assertEquals("RIFF", String(wrapped, 0, 4, Charsets.US_ASCII))
+        assertEquals("WAVE", String(wrapped, 8, 4, Charsets.US_ASCII))
+        assertSame(wrapped, com.example.audio.WavAudioNormalizer.ensurePlayableWav(wrapped, "audio/wav"))
+
+        // 3. TtsAudioCache caches and evicts oldest entries past maxFiles
+        val cacheDir = java.io.File(System.getProperty("java.io.tmpdir"), "tts_cache_test_${System.currentTimeMillis()}").apply { mkdirs() }
+        try {
+            var fakeNow = 1_000L
+            val cache = com.example.audio.TtsAudioCache(
+                cacheDir = cacheDir,
+                maxFiles = 2,
+                maxTotalBytes = 1024 * 1024L,
+                clock = { fakeNow.also { fakeNow += 1_000L } }
+            )
+            val f1 = cache.putCachedWav("ሰላም", "Kore", "Amharic", wrapped)
+            assertTrue(f1.exists())
+            assertNotNull(cache.getCachedWav("ሰላም", "Kore", "Amharic"))
+            cache.putCachedWav("ቡና", "Kore", "Amharic", wrapped)
+            cache.putCachedWav("ውሃ", "Puck", "Amharic", wrapped)
+            assertEquals(2, cacheDir.listFiles()?.count { it.name.endsWith(".wav") })
+            assertNotNull(cache.getCachedWav("ውሃ", "Puck", "Amharic"))
+        } finally {
+            cacheDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testRepositoryNaturalSpeechRoutingCacheByokAndOfflineFallback() = runBlocking {
+        val activeConfigSource = object : com.example.utils.ByokConfigSource {
+            override fun getActiveDecryptedConfig(): com.example.utils.DecryptedByokConfig =
+                com.example.utils.DecryptedByokConfig(
+                    id = "byok_tts",
+                    provider = com.example.utils.ByokProvider.GEMINI,
+                    nickname = "Gemini TTS Key",
+                    modelId = "gemini-3.5-flash",
+                    apiKey = "AIzaTestTtsKey1234"
+                )
+        }
+
+        var failBuiltInTts = false
+        var builtInCalls = 0
+        val fakeBuiltIn = object : com.example.ai.BuiltInGeminiAiClient {
+            override suspend fun transcribeAudio(audioBytes: ByteArray, mimeType: String, prompt: String): String = ""
+            override suspend fun performImageOcr(imageBytes: ByteArray, mimeType: String, prompt: String): String = ""
+            override suspend fun generateText(
+                systemInstruction: String?,
+                messages: List<Pair<String, String>>,
+                temperature: Float?
+            ): String = ""
+            override suspend fun synthesizeSpeech(prompt: String, voiceName: String): Pair<ByteArray, String> {
+                builtInCalls++
+                if (failBuiltInTts) {
+                    throw IllegalStateException("Built-in TTS temporarily unavailable")
+                }
+                return ByteArray(64) { 7 } to "audio/L16;rate=24000"
+            }
+        }
+
+        var byokCalls = 0
+        val fakeByok = object : com.example.data.api.ByokNetworkClient {
+            override suspend fun validateKey(
+                provider: com.example.utils.ByokProvider,
+                apiKey: String,
+                modelId: String
+            ): com.example.data.api.KeyValidationResult = com.example.data.api.KeyValidationResult.Valid
+            override suspend fun generateText(
+                config: com.example.utils.DecryptedByokConfig,
+                systemInstruction: String?,
+                messages: List<Pair<String, String>>
+            ): String = ""
+            override suspend fun performImageOcr(
+                config: com.example.utils.DecryptedByokConfig,
+                base64Image: String,
+                mimeType: String,
+                prompt: String
+            ): String = "{}"
+            override suspend fun synthesizeSpeech(
+                config: com.example.utils.DecryptedByokConfig,
+                prompt: String,
+                voiceName: String
+            ): Pair<ByteArray, String> {
+                byokCalls++
+                return ByteArray(64) { 9 } to "audio/L16;rate=24000"
+            }
+        }
+
+        val cacheDir = java.io.File(System.getProperty("java.io.tmpdir"), "tts_repo_test_${System.currentTimeMillis()}").apply { mkdirs() }
+        try {
+            val cache = com.example.audio.TtsAudioCache(cacheDir)
+            val repo = WorkspaceRepository(
+                dao = MockDao(),
+                byokKeyManager = activeConfigSource,
+                providerAdapter = fakeByok,
+                builtInAiClient = fakeBuiltIn
+            )
+
+            // 1. Built-in Gemini runs FIRST (even when BYOK is present), and caches WAV
+            val first = repo.synthesizeNaturalSpeech("ሰላም", "Kore", "Amharic", cache, isOfflineMode = false)
+            assertTrue(first is com.example.audio.SpeechPronunciationResult.GeminiAudio)
+            assertFalse((first as com.example.audio.SpeechPronunciationResult.GeminiAudio).fromCache)
+            assertEquals(1, builtInCalls)
+            assertEquals(0, byokCalls)
+
+            // 2. Second request hits cache immediately without network call (works offline too!)
+            val cached = repo.synthesizeNaturalSpeech("ሰላም", "Kore", "Amharic", cache, isOfflineMode = true)
+            assertTrue(cached is com.example.audio.SpeechPronunciationResult.GeminiAudio)
+            assertTrue((cached as com.example.audio.SpeechPronunciationResult.GeminiAudio).fromCache)
+            assertEquals(1, builtInCalls)
+
+            // 3. Uncached phrase when Built-in fails falls over to Gemini BYOK
+            failBuiltInTts = true
+            val byokFallback = repo.synthesizeNaturalSpeech("አመሰግናለሁ", "Zephyr", "Amharic", cache, isOfflineMode = false)
+            assertTrue(byokFallback is com.example.audio.SpeechPronunciationResult.GeminiAudio)
+            assertEquals(1, byokCalls)
+
+            // 4. Uncached phrase in Offline Mode falls back cleanly to on-device Android TTS
+            val offlineFallback = repo.synthesizeNaturalSpeech("ውሃ", "Kore", "Amharic", cache, isOfflineMode = true)
+            assertTrue(offlineFallback is com.example.audio.SpeechPronunciationResult.FallbackDeviceTts)
+        } finally {
+            cacheDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun testPdfDocumentHelperAndRepositoryPdfScanningRouting() = runBlocking {
+        // 1. Page range parser validation
+        assertNull(com.example.ocr.PdfDocumentHelper.parsePageRange("", "", 120))
+        assertEquals(5..40, com.example.ocr.PdfDocumentHelper.parsePageRange("5", "40", 120))
+        assertEquals(1..25, com.example.ocr.PdfDocumentHelper.parsePageRange("", "25", 120))
+        assertEquals(100..120, com.example.ocr.PdfDocumentHelper.parsePageRange("100", "999", 120))
+        var invalidCaught = false
+        try {
+            com.example.ocr.PdfDocumentHelper.parsePageRange("20", "10", 120)
+        } catch (_: IllegalArgumentException) {
+            invalidCaught = true
+        }
+        assertTrue("Reversed page range must throw IllegalArgumentException", invalidCaught)
+
+        val fastPrompt = com.example.ocr.PdfDocumentHelper.buildPdfPrompt(
+            sourceLangHint = "Amharic (አማርኛ)",
+            fastMode = true,
+            totalPages = 140,
+            pageRange = null
+        )
+        assertTrue(fastPrompt.contains("140-page PDF"))
+        assertTrue(fastPrompt.contains("Do NOT use any asterisks"))
+
+        // 2. Repository streams <=18MB PDF through Built-in Gemini FIRST and strips asterisks
+        val tempDir = java.io.File(System.getProperty("java.io.tmpdir"), "pdf_repo_test_${System.currentTimeMillis()}").apply { mkdirs() }
+        val smallPdf = java.io.File(tempDir, "textbook_120pp.pdf").apply {
+            writeBytes("%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF".toByteArray())
+        }
+        val fakeBuiltIn = object : com.example.ai.BuiltInGeminiAiClient {
+            override suspend fun transcribeAudio(audioBytes: ByteArray, mimeType: String, prompt: String): String = ""
+            override suspend fun performImageOcr(imageBytes: ByteArray, mimeType: String, prompt: String): String = ""
+            override suspend fun generateText(
+                systemInstruction: String?,
+                messages: List<Pair<String, String>>,
+                temperature: Float?
+            ): String = ""
+            override fun scanPdfDocumentStream(
+                pdfBytes: ByteArray,
+                prompt: String,
+                fastMode: Boolean
+            ): Flow<String> = flow {
+                assertTrue(fastMode)
+                emit("[p. 1–60] *ሰላም*\n")
+                emit("[p. 61–120] ትምህርት")
+            }
+        }
+
+        val repoNoByok = WorkspaceRepository(
+            dao = MockDao(),
+            byokKeyManager = null,
+            builtInAiClient = fakeBuiltIn
+        )
+        try {
+            val events = mutableListOf<com.example.data.PdfScanEvent>()
+            repoNoByok.scanPdfDocument(
+                pdfFile = smallPdf,
+                totalPages = 120,
+                scanMode = com.example.ocr.PdfScanMode.FAST_STUDY_SCAN,
+                pageRange = null,
+                sourceLangHint = "Amharic (አማርኛ)",
+                engineMode = com.example.ocr.OcrEngineMode.AUTOMATIC,
+                isOfflineMode = false,
+                packManager = null,
+                localRunner = null,
+                tempWorkDir = tempDir
+            ).collect { events.add(it) }
+
+            val complete = events.filterIsInstance<com.example.data.PdfScanEvent.Complete>().single()
+            assertFalse("Output must not contain markdown asterisks", complete.fullText.contains("*"))
+            assertEquals("[p. 1–60] ሰላም\n[p. 61–120] ትምህርት", complete.fullText)
+            assertEquals("Amharic / Ge'ez", complete.detectedLanguage)
+
+            // 3. Large >18 MB PDF without BYOK or custom <=25 range returns helpful guidance error
+            val largePdf = java.io.File(tempDir, "huge_archive.pdf")
+            java.io.RandomAccessFile(largePdf, "rw").use { raf ->
+                raf.setLength(com.example.ocr.PdfDocumentHelper.MAX_INLINE_PDF_BYTES + 1024L)
+            }
+            val largeEvents = mutableListOf<com.example.data.PdfScanEvent>()
+            repoNoByok.scanPdfDocument(
+                pdfFile = largePdf,
+                totalPages = 200,
+                scanMode = com.example.ocr.PdfScanMode.FAST_STUDY_SCAN,
+                pageRange = null,
+                sourceLangHint = "Amharic",
+                engineMode = com.example.ocr.OcrEngineMode.AUTOMATIC,
+                isOfflineMode = false,
+                packManager = null,
+                localRunner = null,
+                tempWorkDir = tempDir
+            ).collect { largeEvents.add(it) }
+            val errEvent = largeEvents.filterIsInstance<com.example.data.PdfScanEvent.Error>().single()
+            assertTrue(errEvent.message.contains("18 MB"))
+
+            // 4. Large >18 MB PDF WITH Gemini BYOK routes through Files API scanPdfDocument
+            val activeConfigSource = object : com.example.utils.ByokConfigSource {
+                override fun getActiveDecryptedConfig(): com.example.utils.DecryptedByokConfig =
+                    com.example.utils.DecryptedByokConfig(
+                        id = "byok_pdf",
+                        provider = com.example.utils.ByokProvider.GEMINI,
+                        nickname = "Gemini PDF",
+                        modelId = "gemini-3.5-flash",
+                        apiKey = "AIzaTestPdfKey"
+                    )
+            }
+            var filesApiCalled = false
+            val fakeByok = object : com.example.data.api.ByokNetworkClient {
+                override suspend fun validateKey(
+                    provider: com.example.utils.ByokProvider,
+                    apiKey: String,
+                    modelId: String
+                ): com.example.data.api.KeyValidationResult = com.example.data.api.KeyValidationResult.Valid
+                override suspend fun generateText(
+                    config: com.example.utils.DecryptedByokConfig,
+                    systemInstruction: String?,
+                    messages: List<Pair<String, String>>
+                ): String = ""
+                override suspend fun performImageOcr(
+                    config: com.example.utils.DecryptedByokConfig,
+                    base64Image: String,
+                    mimeType: String,
+                    prompt: String
+                ): String = "{}"
+                override suspend fun scanPdfDocument(
+                    config: com.example.utils.DecryptedByokConfig,
+                    pdfFile: java.io.File,
+                    prompt: String,
+                    fastMode: Boolean,
+                    onProgress: ((String) -> Unit)?
+                ): Pair<String, String> {
+                    filesApiCalled = true
+                    return "መጽሐፍ 200 ገጽ" to "Gemini Files API"
+                }
+            }
+            val repoWithByok = WorkspaceRepository(
+                dao = MockDao(),
+                byokKeyManager = activeConfigSource,
+                providerAdapter = fakeByok,
+                builtInAiClient = fakeBuiltIn
+            )
+            val byokEvents = mutableListOf<com.example.data.PdfScanEvent>()
+            repoWithByok.scanPdfDocument(
+                pdfFile = largePdf,
+                totalPages = 200,
+                scanMode = com.example.ocr.PdfScanMode.FAST_STUDY_SCAN,
+                pageRange = null,
+                sourceLangHint = "Amharic",
+                engineMode = com.example.ocr.OcrEngineMode.AUTOMATIC,
+                isOfflineMode = false,
+                packManager = null,
+                localRunner = null,
+                tempWorkDir = tempDir
+            ).collect { byokEvents.add(it) }
+            assertTrue(filesApiCalled)
+            val byokComplete = byokEvents.filterIsInstance<com.example.data.PdfScanEvent.Complete>().single()
+            assertEquals("መጽሐፍ 200 ገጽ", byokComplete.fullText)
+            assertEquals("Gemini Files API", byokComplete.engineUsed)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }
+
 
 

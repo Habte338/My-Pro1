@@ -24,12 +24,16 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.R
 
 data class FidelSeries(
     val baseName: String,
@@ -107,7 +111,7 @@ fun ReviewWorkspaceScreen(viewModel: WorkspaceViewModel) {
         }
 
         when (selectedTab) {
-            0 -> FidelExplorerSection()
+            0 -> FidelExplorerSection(viewModel)
             1 -> FlashcardsStudySection(viewModel)
             2 -> ReviewQuizSection(viewModel)
         }
@@ -119,9 +123,11 @@ fun ReviewWorkspaceScreen(viewModel: WorkspaceViewModel) {
 // Standard Ethiopic Order Names & Etymology Verification
 // ----------------------------------------------------
 @Composable
-fun FidelExplorerSection() {
+fun FidelExplorerSection(viewModel: WorkspaceViewModel) {
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
+    val ttsSynthesizing by viewModel.ttsSynthesizing.collectAsStateWithLifecycle()
+    val ttsPlayingKey by viewModel.ttsPlayingKey.collectAsStateWithLifecycle()
 
     val fidelList = remember {
         listOf(
@@ -180,30 +186,7 @@ fun FidelExplorerSection() {
             .fillMaxSize()
             .padding(horizontal = 16.dp)
     ) {
-        // Guide Card
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
-            shape = RoundedCornerShape(16.dp)
-        ) {
-            val citedCount = remember(fidelList) { fidelList.count { it.isVerifiedClassicalEtymology } }
-            val unverifiedCount = remember(fidelList) { fidelList.count { !it.isVerifiedClassicalEtymology } }
-            Column(modifier = Modifier.padding(12.dp)) {
-                Text(
-                    text = "ፊደል (Ge'ez Abugida Matrix) — ${fidelList.size} Series × 7 Orders (${fidelList.size * 7} Glyphs)",
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Text(
-                    text = "Standard 7 orders: ግዕዝ, ካዕብ, ሣልስ, ራብዕ, ኃምስ, ሳድስ, ሳብዕ • Transliteration: Ethiopian Semitic / Leslau (ä, u, i, a, ē, ə, o) • $citedCount classical series cited (Leslau 1995; Dillmann 1899), $unverifiedCount marked unverified. Tap any glyph to inspect.",
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(10.dp))
+        Spacer(modifier = Modifier.height(4.dp))
 
         // Selected Character Details Card
         selectedFidel?.let { (series, orderIdx) ->
@@ -263,13 +246,34 @@ fun FidelExplorerSection() {
                             )
                         }
 
-                        IconButton(
-                            onClick = {
-                                clipboardManager.setText(AnnotatedString(char))
-                                Toast.makeText(context, "Copied '$char' to clipboard!", Toast.LENGTH_SHORT).show()
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            val fidelSpeechText = "${char}። ${series.exampleAmharic}"
+                            val isFidelPlaying = ttsPlayingKey == fidelSpeechText.trim()
+                            val speakCd = stringResource(
+                                if (isFidelPlaying) R.string.tts_stop_cd else R.string.tts_speak_cd
+                            )
+                            IconButton(
+                                onClick = { viewModel.speakPronunciation(context, fidelSpeechText, "am-ET") },
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .semantics { contentDescription = speakCd }
+                                    .testTag("fidel_speak_button")
+                            ) {
+                                if (isFidelPlaying && ttsSynthesizing) {
+                                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                } else {
+                                    Text(if (isFidelPlaying) "⏹️" else "🔊", fontSize = 18.sp)
+                                }
                             }
-                        ) {
-                            Text("📋", fontSize = 18.sp)
+                            IconButton(
+                                onClick = {
+                                    clipboardManager.setText(AnnotatedString(char))
+                                    Toast.makeText(context, "Copied '$char' to clipboard!", Toast.LENGTH_SHORT).show()
+                                },
+                                modifier = Modifier.size(48.dp)
+                            ) {
+                                Text("📋", fontSize = 18.sp)
+                            }
                         }
                     }
 
@@ -307,33 +311,61 @@ fun FidelExplorerSection() {
             }
         }
 
-        // Table Header (7 Standard Ethiopic Vowel Orders)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 4.dp, horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text("Root", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.width(46.dp))
-            listOf("1: ግዕዝ", "2: ካዕብ", "3: ሣልስ", "4: ራብዕ", "5: ኃምስ", "6: ሳድስ", "7: ሳብዕ").forEach { name ->
-                Text(
-                    text = name,
-                    fontSize = 8.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.weight(1f),
-                    textAlign = TextAlign.Center
-                )
-            }
-        }
-
-        HorizontalDivider(modifier = Modifier.padding(bottom = 6.dp), color = MaterialTheme.colorScheme.outline.copy(alpha = 0.15f))
-
-        // Matrix Lazy List
+        // Matrix Lazy List (Guide Card + Header + 33 Fidel Series scroll smoothly together)
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("fidel_matrix_list"),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
+            item(key = "fidel_guide_card") {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
+                    shape = RoundedCornerShape(16.dp)
+                ) {
+                    val citedCount = remember(fidelList) { fidelList.count { it.isVerifiedClassicalEtymology } }
+                    val unverifiedCount = remember(fidelList) { fidelList.count { !it.isVerifiedClassicalEtymology } }
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text(
+                            text = "ፊደል (Ge'ez Abugida Matrix) — ${fidelList.size} Series × 7 Orders (${fidelList.size * 7} Glyphs)",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = "Standard 7 orders: ግዕዝ, ካዕብ, ሣልስ, ራብዕ, ኃምስ, ሳድስ, ሳብዕ • Transliteration: Ethiopian Semitic / Leslau (ä, u, i, a, ē, ə, o) • $citedCount classical series cited (Leslau 1995; Dillmann 1899), $unverifiedCount marked unverified. Tap any glyph to inspect.",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            item(key = "fidel_table_header") {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp, horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Root", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.width(46.dp))
+                        listOf("1: ግዕዝ", "2: ካዕብ", "3: ሣልስ", "4: ራብዕ", "5: ኃምስ", "6: ሳድስ", "7: ሳብዕ").forEach { name ->
+                            Text(
+                                text = name,
+                                fontSize = 8.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.weight(1f),
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.15f))
+                }
+            }
+
             items(fidelList) { series ->
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -411,7 +443,10 @@ fun FlashcardsStudySection(viewModel: WorkspaceViewModel) {
         )
     }
 
+    val context = LocalContext.current
     val masteryMap by viewModel.flashcardMasteryMap.collectAsStateWithLifecycle()
+    val ttsSynthesizing by viewModel.ttsSynthesizing.collectAsStateWithLifecycle()
+    val ttsPlayingKey by viewModel.ttsPlayingKey.collectAsStateWithLifecycle()
     var currentIndex by remember { mutableStateOf(0) }
     var isFlipped by remember { mutableStateOf(false) }
 
@@ -513,18 +548,40 @@ fun FlashcardsStudySection(viewModel: WorkspaceViewModel) {
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.primary
                             )
-                            if (isMastered) {
-                                Surface(
-                                    color = Color(0xFF10B981).copy(alpha = 0.15f),
-                                    shape = RoundedCornerShape(8.dp)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                if (isMastered) {
+                                    Surface(
+                                        color = Color(0xFF10B981).copy(alpha = 0.15f),
+                                        shape = RoundedCornerShape(8.dp)
+                                    ) {
+                                        Text(
+                                            text = "✓ MASTERED (IN ROOM)",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color(0xFF047857),
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+                                val isCardPlaying = ttsPlayingKey == currentCard.prompt.trim()
+                                val cardSpeakCd = stringResource(
+                                    if (isCardPlaying) R.string.tts_stop_cd else R.string.tts_speak_cd
+                                )
+                                IconButton(
+                                    onClick = { viewModel.speakPronunciation(context, currentCard.prompt, "am-ET") },
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .semantics { contentDescription = cardSpeakCd }
+                                        .testTag("flashcard_speak_button")
                                 ) {
-                                    Text(
-                                        text = "✓ MASTERED (IN ROOM)",
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = Color(0xFF047857),
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                    )
+                                    if (isCardPlaying && ttsSynthesizing) {
+                                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                    } else {
+                                        Text(if (isCardPlaying) "⏹️" else "🔊", fontSize = 18.sp)
+                                    }
                                 }
                             }
                         }

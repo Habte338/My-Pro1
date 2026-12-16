@@ -2,6 +2,10 @@ package com.example.data
 
 import com.example.ai.BuiltInGeminiAiClient
 import com.example.ai.FirebaseAiService
+import com.example.audio.GeminiSpeechConfig
+import com.example.audio.SpeechPronunciationResult
+import com.example.audio.TtsAudioCache
+import com.example.audio.WavAudioNormalizer
 import com.example.data.api.ByokNetworkClient
 import com.example.data.api.ByokProviderAdapter
 import com.example.data.api.KeyValidationResult
@@ -12,6 +16,12 @@ import com.example.data.db.QuizScoreEntity
 import com.example.data.db.TranscriptionSession
 import com.example.data.db.VoiceRecordingEntity
 import com.example.data.db.WorkspaceDao
+import com.example.ocr.HybridOcrRouter
+import com.example.ocr.LocalOcrRunner
+import com.example.ocr.OcrEngineMode
+import com.example.ocr.OcrLanguagePackManager
+import com.example.ocr.PdfDocumentHelper
+import com.example.ocr.PdfScanMode
 import com.example.utils.AudioChunk
 import com.example.utils.AudioChunker
 import com.example.utils.ByokConfigSource
@@ -28,6 +38,17 @@ import retrofit2.HttpException
 import java.io.File
 import java.net.SocketTimeoutException
 
+sealed class PdfScanEvent {
+    data class Progress(val message: String) : PdfScanEvent()
+    data class Chunk(val deltaText: String, val engineUsed: String) : PdfScanEvent()
+    data class Complete(
+        val fullText: String,
+        val detectedLanguage: String,
+        val engineUsed: String
+    ) : PdfScanEvent()
+    data class Error(val message: String) : PdfScanEvent()
+}
+
 @JsonClass(generateAdapter = true)
 data class StructuredScriptPayload(
     val originalLanguage: String = "",
@@ -38,7 +59,8 @@ data class OcrResult(
     val originalLanguage: String = "",
     val transcription: String = "",
     val translation: String = "",
-    val error: String? = null
+    val error: String? = null,
+    val engineUsed: String = ""
 )
 
 class WorkspaceRepository(
@@ -176,10 +198,20 @@ class WorkspaceRepository(
         return providerAdapter.validateKey(provider, apiKey, modelId)
     }
 
-    // Fast Multimodal Audio Transcription ONLY (no automatic translation; automatically splits long/large recordings)
+    fun getActiveGeminiByokApiKey(): String? {
+        val config = byokKeyManager?.getActiveDecryptedConfig() ?: return null
+        return if (config.provider == ByokProvider.GEMINI && config.apiKey.isNotBlank()) {
+            config.apiKey
+        } else {
+            null
+        }
+    }
+
+    // Fast Multimodal Audio Transcription ONLY (no automatic translation; prefers Gemini Transcribe 1 on Gemini BYOK and splits long recordings on fallback)
     suspend fun transcribeAndDetectAudio(
         audioFile: File,
         sourceLangHint: String = "Auto-Detect",
+        speakerLabels: Boolean = false,
         onProgress: ((String) -> Unit)? = null
     ): OcrResult {
         val config = byokKeyManager?.getActiveDecryptedConfig()
@@ -188,6 +220,67 @@ class WorkspaceRepository(
         }
         if (!audioFile.exists() || audioFile.length() == 0L) {
             return OcrResult(error = "Audio file is empty or missing.")
+        }
+
+        val hintClause = if (sourceLangHint.isNotBlank() && sourceLangHint != "Auto-Detect") {
+            "Language hint: $sourceLangHint (verify from audio)."
+        } else {
+            "Detect the spoken language automatically (e.g. Amharic, Tigrinya, Oromo, Somali, English)."
+        }
+
+        val speakerClause = if (speakerLabels) {
+            "Identify distinct speakers in order of appearance using 'Speaker 1:', 'Speaker 2:', etc., starting each speaker turn on a new line."
+        } else {
+            ""
+        }
+
+        val basePrompt = buildString {
+            appendLine("Transcribe this audio fast and accurately. Do NOT translate.")
+            appendLine(hintClause)
+            appendLine("Use proper native script (e.g. Ge'ez/Ethiopic script for Amharic or Tigrinya, never romanize).")
+            if (speakerClause.isNotBlank()) {
+                appendLine(speakerClause)
+            }
+            appendLine("Output ONLY raw JSON:")
+            append("""{"originalLanguage":"<language>","transcription":"<native-script transcription>"}""")
+        }.trim()
+
+        // Prefer dedicated Gemini Transcribe 1 with streaming Files API upload for Gemini BYOK keys (supports multi-hour audio & native diarization)
+        if (config != null && config.provider == ByokProvider.GEMINI) {
+            val mimeType = com.example.utils.SharedAudioInbox.extensionToGeminiMimeType(audioFile.extension.lowercase())
+            try {
+                val directResult = providerAdapter.transcribeAudioFile(
+                    config = config,
+                    audioFile = audioFile,
+                    mimeType = mimeType,
+                    prompt = basePrompt,
+                    speakerLabels = speakerLabels,
+                    onProgress = onProgress
+                )
+                if (directResult != null && directResult.first.isNotBlank()) {
+                    val detected = if (directResult.first.any { it in '\u1200'..'\u137F' }) {
+                        "Amharic / Ge'ez"
+                    } else if (sourceLangHint.isNotBlank() && sourceLangHint != "Auto-Detect") {
+                        sourceLangHint
+                    } else {
+                        "Detected Spoken Language"
+                    }
+                    return OcrResult(
+                        originalLanguage = detected,
+                        transcription = directResult.first.trim(),
+                        translation = "",
+                        engineUsed = directResult.second
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                if (!isTransientByokFailure(e)) {
+                    val sanitized = (e.message ?: "Network error").replace(config.apiKey, "[REDACTED]")
+                    return OcrResult(error = "Audio Transcription Error: $sanitized")
+                }
+                onProgress?.invoke("Switching to segmented Gemini transcription...")
+            }
         }
 
         val chunks: List<AudioChunk> = try {
@@ -199,21 +292,8 @@ class WorkspaceRepository(
             return OcrResult(error = "Audio file is empty or unreadable.")
         }
 
-        val hintClause = if (sourceLangHint.isNotBlank() && sourceLangHint != "Auto-Detect") {
-            "Language hint: $sourceLangHint (verify from audio)."
-        } else {
-            "Detect the spoken language automatically (e.g. Amharic, Tigrinya, Oromo, Somali, English)."
-        }
-
-        val basePrompt = """
-            Transcribe this audio fast and accurately. Do NOT translate.
-            $hintClause
-            Use proper native script (e.g. Ge'ez/Ethiopic script for Amharic or Tigrinya, never romanize).
-            Output ONLY raw JSON:
-            {"originalLanguage":"<language>","transcription":"<native-script transcription>"}
-        """.trimIndent()
-
         var detectedLanguage = ""
+        var resolvedEngine = ""
         val combinedTranscript = mutableListOf<String>()
 
         try {
@@ -243,6 +323,9 @@ class WorkspaceRepository(
                 if (detectedLanguage.isBlank() && chunkResult.originalLanguage.isNotBlank()) {
                     detectedLanguage = chunkResult.originalLanguage
                 }
+                if (resolvedEngine.isBlank() && chunkResult.engineUsed.isNotBlank()) {
+                    resolvedEngine = chunkResult.engineUsed
+                }
                 if (chunkResult.transcription.isNotBlank()) {
                     combinedTranscript.add(chunkResult.transcription)
                 }
@@ -250,7 +333,8 @@ class WorkspaceRepository(
             return OcrResult(
                 originalLanguage = detectedLanguage.ifBlank { "Detected Spoken Language" },
                 transcription = combinedTranscript.joinToString("\n\n"),
-                translation = ""
+                translation = "",
+                engineUsed = resolvedEngine.ifBlank { "Built-in Gemini" }
             )
         } finally {
             chunks.filter { it.isTemporary }.forEach { chunk ->
@@ -331,6 +415,7 @@ class WorkspaceRepository(
             return try {
                 val jsonText = builtInAiClient.transcribeAudio(audioBytes, mimeType, prompt)
                 parseStructuredScriptJson(jsonText, defaultLanguage = "Detected Spoken Language")
+                    .copy(engineUsed = "Built-in Gemini")
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Exception) {
@@ -346,6 +431,7 @@ class WorkspaceRepository(
                 prompt = prompt
             )
             parseScriptOnlyJson(jsonText, defaultLanguage = "Detected Spoken Language")
+                .copy(engineUsed = "${config.provider.displayName} BYOK")
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
@@ -353,6 +439,7 @@ class WorkspaceRepository(
                 return try {
                     val fallbackJson = builtInAiClient.transcribeAudio(audioBytes, mimeType, prompt)
                     parseStructuredScriptJson(fallbackJson, defaultLanguage = "Detected Spoken Language")
+                        .copy(engineUsed = "Built-in Gemini fallback")
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (fallbackErr: Exception) {
@@ -367,8 +454,8 @@ class WorkspaceRepository(
         }
     }
 
-    suspend fun transcribeAudio(audioFile: File): String {
-        val result = transcribeAndDetectAudio(audioFile)
+    suspend fun transcribeAudio(audioFile: File, speakerLabels: Boolean = false): String {
+        val result = transcribeAndDetectAudio(audioFile = audioFile, speakerLabels = speakerLabels)
         return result.error?.let { "Error: $it" } ?: result.transcription
     }
 
@@ -495,6 +582,34 @@ class WorkspaceRepository(
         }
     }
 
+    suspend fun performHybridOcr(
+        imageFile: File,
+        sourceLangHint: String = "Auto-Detect",
+        engineMode: com.example.ocr.OcrEngineMode = com.example.ocr.OcrEngineMode.AUTOMATIC,
+        isOfflineMode: Boolean = false,
+        packManager: com.example.ocr.OcrLanguagePackManager? = null,
+        localRunner: com.example.ocr.LocalOcrRunner? = null
+    ): OcrResult {
+        return com.example.ocr.HybridOcrRouter.execute(
+            imageFile = imageFile,
+            sourceLangHint = sourceLangHint,
+            engineMode = engineMode,
+            isOfflineMode = isOfflineMode,
+            packManager = packManager,
+            localRunner = localRunner,
+            onlineGeminiScan = {
+                performOcrOnImage(imageFile = imageFile, sourceLangHint = sourceLangHint)
+                    .let { res ->
+                        if (res.error == null && res.engineUsed.isBlank()) {
+                            res.copy(engineUsed = "Online Gemini")
+                        } else {
+                            res
+                        }
+                    }
+            }
+        )
+    }
+
     suspend fun analyzeStudyText(text: String, sourceLang: String): String {
         val prompt = """
             Provide a concise study breakdown for this $sourceLang text:
@@ -524,6 +639,442 @@ class WorkspaceRepository(
                 ).replace("*", "")
             }
         )
+    }
+
+    /**
+     * Synthesizes natural Gemini pronunciation audio (`gemini-3.8-flash-lite-tts` / `gemini-3.8-flash-tts`),
+     * preferring the local WAV cache first, then Built-in Gemini (Firebase AI Logic), with optional
+     * Gemini BYOK failover and clean fallback signaling to on-device Android TTS when offline/unavailable.
+     */
+    suspend fun synthesizeNaturalSpeech(
+        text: String,
+        voiceName: String,
+        languageHint: String,
+        cache: TtsAudioCache,
+        isOfflineMode: Boolean
+    ): SpeechPronunciationResult {
+        val (preparedText, _) = GeminiSpeechConfig.prepareSpeechText(text)
+        if (preparedText.isBlank()) {
+            return SpeechPronunciationResult.FallbackDeviceTts("Empty text")
+        }
+
+        val cachedFile = cache.getCachedWav(preparedText, voiceName, languageHint)
+        if (cachedFile != null) {
+            return SpeechPronunciationResult.GeminiAudio(
+                wavFile = cachedFile,
+                voiceName = voiceName,
+                modelUsed = "Cached Gemini WAV",
+                fromCache = true
+            )
+        }
+
+        if (isOfflineMode) {
+            return SpeechPronunciationResult.FallbackDeviceTts("Offline Mode active")
+        }
+
+        val prompt = GeminiSpeechConfig.buildTtsPrompt(preparedText, languageHint)
+
+        // 1. Built-in Gemini first (Firebase AI Logic, no API key required)
+        val builtInAttempt = try {
+            val (rawBytes, mimeType) = builtInAiClient.synthesizeSpeech(prompt = prompt, voiceName = voiceName)
+            val wavBytes = WavAudioNormalizer.ensurePlayableWav(rawBytes, mimeType)
+            val savedFile = cache.putCachedWav(preparedText, voiceName, languageHint, wavBytes)
+            SpeechPronunciationResult.GeminiAudio(
+                wavFile = savedFile,
+                voiceName = voiceName,
+                modelUsed = "Gemini TTS",
+                fromCache = false
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            e
+        }
+
+        if (builtInAttempt is SpeechPronunciationResult.GeminiAudio) {
+            return builtInAttempt
+        }
+        val builtInError = builtInAttempt as Exception
+
+        // 2. Optional Gemini BYOK fallback if user configured a Gemini key
+        val config = byokKeyManager?.getActiveDecryptedConfig()
+        if (config != null && config.provider == ByokProvider.GEMINI) {
+            try {
+                val (rawBytes, mimeType) = providerAdapter.synthesizeSpeech(
+                    config = config,
+                    prompt = prompt,
+                    voiceName = voiceName
+                )
+                val wavBytes = WavAudioNormalizer.ensurePlayableWav(rawBytes, mimeType)
+                val savedFile = cache.putCachedWav(preparedText, voiceName, languageHint, wavBytes)
+                return SpeechPronunciationResult.GeminiAudio(
+                    wavFile = savedFile,
+                    voiceName = voiceName,
+                    modelUsed = "Gemini BYOK TTS",
+                    fromCache = false
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                // Fall through cleanly to on-device Android TTS
+            }
+        }
+
+        val reason = builtInError.message?.takeIf { it.isNotBlank() } ?: "Gemini speech unavailable"
+        return SpeechPronunciationResult.FallbackDeviceTts(reason)
+    }
+
+    /**
+     * Scans a multi-page PDF document (supporting 100+ page textbooks in seconds via Gemini native
+     * PDF understanding, Files API for >18 MB PDFs on Gemini BYOK, and local PdfRenderer + Hybrid OCR fallback).
+     */
+    fun scanPdfDocument(
+        pdfFile: File,
+        totalPages: Int,
+        scanMode: PdfScanMode,
+        pageRange: IntRange?,
+        sourceLangHint: String,
+        engineMode: OcrEngineMode,
+        isOfflineMode: Boolean,
+        packManager: OcrLanguagePackManager?,
+        localRunner: LocalOcrRunner?,
+        tempWorkDir: File
+    ): Flow<PdfScanEvent> = flow {
+        if (!pdfFile.exists() || pdfFile.length() == 0L) {
+            emit(PdfScanEvent.Error("Selected PDF file is missing or empty."))
+            return@flow
+        }
+
+        val effectiveRange = pageRange ?: 1..totalPages.coerceAtLeast(1)
+        val fastMode = scanMode == PdfScanMode.FAST_STUDY_SCAN
+        val wantsLocalEngine = isOfflineMode ||
+            engineMode == OcrEngineMode.TESSERACT ||
+            engineMode == OcrEngineMode.ML_KIT
+
+        if (wantsLocalEngine) {
+            emitAll(
+                scanPdfWithOfflineRenderer(
+                    pdfFile = pdfFile,
+                    totalPages = totalPages,
+                    pageRange = effectiveRange,
+                    sourceLangHint = sourceLangHint,
+                    engineMode = if (isOfflineMode && engineMode == OcrEngineMode.ONLINE_GEMINI) OcrEngineMode.AUTOMATIC else engineMode,
+                    isOfflineMode = true,
+                    packManager = packManager,
+                    localRunner = localRunner,
+                    tempWorkDir = tempWorkDir
+                )
+            )
+            return@flow
+        }
+
+        val sizeBytes = pdfFile.length()
+        val config = byokKeyManager?.getActiveDecryptedConfig()
+        val geminiByok = config?.takeIf { it.provider == ByokProvider.GEMINI }
+
+        // Large PDF (>18 MB up to 50 MB): prefer Gemini Files API if Gemini BYOK is configured,
+        // or slice custom range <=25 pages to fit under 18 MB for Built-in Gemini.
+        if (sizeBytes > PdfDocumentHelper.MAX_INLINE_PDF_BYTES) {
+            if (geminiByok != null) {
+                emit(PdfScanEvent.Progress("Uploading ${PdfDocumentHelper.formatByteSize(sizeBytes)} PDF to Gemini Files API..."))
+                val prompt = PdfDocumentHelper.buildPdfPrompt(
+                    sourceLangHint = sourceLangHint,
+                    fastMode = fastMode,
+                    totalPages = totalPages,
+                    pageRange = pageRange,
+                    subsetAlreadySliced = false
+                )
+                try {
+                    val (text, engine) = providerAdapter.scanPdfDocument(
+                        config = geminiByok,
+                        pdfFile = pdfFile,
+                        prompt = prompt,
+                        fastMode = fastMode,
+                        onProgress = null
+                    )
+                    val cleanText = text.replace("*", "").trim()
+                    emit(PdfScanEvent.Chunk(cleanText, engine))
+                    emit(
+                        PdfScanEvent.Complete(
+                            fullText = cleanText,
+                            detectedLanguage = detectDocumentLanguage(cleanText, sourceLangHint),
+                            engineUsed = engine
+                        )
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    val sanitized = (e.message ?: "PDF scan failed.").replace(geminiByok.apiKey, "[REDACTED]")
+                    emit(PdfScanEvent.Error(sanitized))
+                }
+                return@flow
+            }
+
+            if (pageRange == null || effectiveRange.count() > PdfDocumentHelper.MAX_SUBSET_PACK_PAGES) {
+                emit(
+                    PdfScanEvent.Error(
+                        "PDF is ${PdfDocumentHelper.formatByteSize(sizeBytes)} (over 18 MB inline limit). Set a custom page range (up to ${PdfDocumentHelper.MAX_SUBSET_PACK_PAGES} pages) or add a Gemini BYOK key in Settings for up to 50 MB / 1,000 pages."
+                    )
+                )
+                return@flow
+            }
+
+            emit(PdfScanEvent.Progress("Packing pages ${effectiveRange.first}–${effectiveRange.last} under 18 MB..."))
+            val subsetFile = File(tempWorkDir, "pdf_subset_${System.currentTimeMillis()}.pdf")
+            try {
+                PdfDocumentHelper.createSubsetPdf(
+                    sourcePdf = pdfFile,
+                    outputPdf = subsetFile,
+                    pageRange = effectiveRange
+                )
+                if (subsetFile.length() > PdfDocumentHelper.MAX_INLINE_PDF_BYTES) {
+                    emit(
+                        PdfScanEvent.Error(
+                            "Selected page range is still ${PdfDocumentHelper.formatByteSize(subsetFile.length())} (>18 MB). Try fewer pages or add a Gemini BYOK key."
+                        )
+                    )
+                    return@flow
+                }
+                val subsetPrompt = PdfDocumentHelper.buildPdfPrompt(
+                    sourceLangHint = sourceLangHint,
+                    fastMode = fastMode,
+                    totalPages = totalPages,
+                    pageRange = effectiveRange,
+                    subsetAlreadySliced = true
+                )
+                val engineLabel = if (fastMode) {
+                    "Built-in Gemini (${FirebaseAiService.FALLBACK_MODEL})"
+                } else {
+                    "Built-in Gemini (${FirebaseAiService.DEFAULT_MODEL})"
+                }
+                val buffer = StringBuilder()
+                builtInAiClient.scanPdfDocumentStream(
+                    pdfBytes = subsetFile.readBytes(),
+                    prompt = subsetPrompt,
+                    fastMode = fastMode
+                ).collect { chunk ->
+                    val cleaned = chunk.replace("*", "")
+                    if (cleaned.isNotEmpty()) {
+                        buffer.append(cleaned)
+                        emit(PdfScanEvent.Chunk(cleaned, engineLabel))
+                    }
+                }
+                val finalText = buffer.toString().trim()
+                if (finalText.isBlank()) {
+                    emit(PdfScanEvent.Error("Gemini returned an empty PDF scan."))
+                } else {
+                    emit(
+                        PdfScanEvent.Complete(
+                            fullText = finalText,
+                            detectedLanguage = detectDocumentLanguage(finalText, sourceLangHint),
+                            engineUsed = engineLabel
+                        )
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                emit(PdfScanEvent.Error(e.message ?: "Failed to scan PDF page range."))
+            } finally {
+                try {
+                    if (subsetFile.exists()) subsetFile.delete()
+                } catch (_: Exception) {}
+            }
+            return@flow
+        }
+
+        // Standard <=18 MB PDF: Built-in Gemini FIRST (supports 100–300+ text/mixed pages in seconds)
+        val prompt = PdfDocumentHelper.buildPdfPrompt(
+            sourceLangHint = sourceLangHint,
+            fastMode = fastMode,
+            totalPages = totalPages,
+            pageRange = pageRange,
+            subsetAlreadySliced = false
+        )
+        val engineLabel = if (fastMode) {
+            "Built-in Gemini (${FirebaseAiService.FALLBACK_MODEL})"
+        } else {
+            "Built-in Gemini (${FirebaseAiService.DEFAULT_MODEL})"
+        }
+        emit(
+            PdfScanEvent.Progress(
+                if (fastMode) "Fast-scanning $totalPages pages with Gemini..." else "Extracting script from $totalPages pages..."
+            )
+        )
+
+        val streamBuffer = StringBuilder()
+        var builtInFailure: Exception? = null
+        try {
+            val pdfBytes = pdfFile.readBytes()
+            builtInAiClient.scanPdfDocumentStream(
+                pdfBytes = pdfBytes,
+                prompt = prompt,
+                fastMode = fastMode
+            ).collect { chunk ->
+                val cleaned = chunk.replace("*", "")
+                if (cleaned.isNotEmpty()) {
+                    streamBuffer.append(cleaned)
+                    emit(PdfScanEvent.Chunk(cleaned, engineLabel))
+                }
+            }
+            val finalText = streamBuffer.toString().trim()
+            if (finalText.isNotBlank()) {
+                emit(
+                    PdfScanEvent.Complete(
+                        fullText = finalText,
+                        detectedLanguage = detectDocumentLanguage(finalText, sourceLangHint),
+                        engineUsed = engineLabel
+                    )
+                )
+                return@flow
+            }
+            builtInFailure = IllegalStateException("Gemini returned an empty PDF scan.")
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            builtInFailure = e
+        }
+
+        // Fail over to optional Gemini BYOK if nothing streamed yet & transient/unsupported error
+        if (streamBuffer.isEmpty() && geminiByok != null && isTransientByokFailure(builtInFailure ?: Exception())) {
+            try {
+                emit(PdfScanEvent.Progress("Switching to optional Gemini BYOK for PDF scan..."))
+                val (text, byokEngine) = providerAdapter.scanPdfDocument(
+                    config = geminiByok,
+                    pdfFile = pdfFile,
+                    prompt = prompt,
+                    fastMode = fastMode,
+                    onProgress = null
+                )
+                val cleanText = text.replace("*", "").trim()
+                emit(PdfScanEvent.Chunk(cleanText, byokEngine))
+                emit(
+                    PdfScanEvent.Complete(
+                        fullText = cleanText,
+                        detectedLanguage = detectDocumentLanguage(cleanText, sourceLangHint),
+                        engineUsed = byokEngine
+                    )
+                )
+                return@flow
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (byokErr: Exception) {
+                val sanitized = (byokErr.message ?: "PDF scan failed.").replace(geminiByok.apiKey, "[REDACTED]")
+                emit(PdfScanEvent.Error(sanitized))
+                return@flow
+            }
+        }
+
+        // If Automatic mode & online failed before streaming, try local offline PdfRenderer + Hybrid OCR
+        if (streamBuffer.isEmpty() && engineMode == OcrEngineMode.AUTOMATIC && localRunner != null) {
+            emit(PdfScanEvent.Progress("Online Gemini unavailable — trying offline page OCR..."))
+            emitAll(
+                scanPdfWithOfflineRenderer(
+                    pdfFile = pdfFile,
+                    totalPages = totalPages,
+                    pageRange = effectiveRange,
+                    sourceLangHint = sourceLangHint,
+                    engineMode = OcrEngineMode.AUTOMATIC,
+                    isOfflineMode = true,
+                    packManager = packManager,
+                    localRunner = localRunner,
+                    tempWorkDir = tempWorkDir
+                )
+            )
+            return@flow
+        }
+
+        emit(PdfScanEvent.Error(builtInFailure?.message ?: "PDF scan failed."))
+    }
+
+    private fun scanPdfWithOfflineRenderer(
+        pdfFile: File,
+        totalPages: Int,
+        pageRange: IntRange,
+        sourceLangHint: String,
+        engineMode: OcrEngineMode,
+        isOfflineMode: Boolean,
+        packManager: OcrLanguagePackManager?,
+        localRunner: LocalOcrRunner?,
+        tempWorkDir: File
+    ): Flow<PdfScanEvent> = flow {
+        val pageDir = File(tempWorkDir, "pdf_pages_${System.currentTimeMillis()}")
+        try {
+            val cappedCount = minOf(pageRange.count(), PdfDocumentHelper.MAX_OFFLINE_RENDER_PAGES)
+            val truncated = pageRange.count() > PdfDocumentHelper.MAX_OFFLINE_RENDER_PAGES
+            emit(PdfScanEvent.Progress("Rendering $cappedCount page(s) for offline OCR..."))
+            val renderedPages = PdfDocumentHelper.renderPagesToImages(
+                pdfFile = pdfFile,
+                outputDir = pageDir,
+                pageRange = pageRange,
+                maxPages = PdfDocumentHelper.MAX_OFFLINE_RENDER_PAGES
+            )
+            if (renderedPages.isEmpty()) {
+                emit(PdfScanEvent.Error("Could not render pages from this PDF."))
+                return@flow
+            }
+
+            val accumulated = StringBuilder()
+            var lastEngine = "Offline PDF OCR"
+            var detectedLang = ""
+            renderedPages.forEachIndexed { idx, (pageNum, pageImg) ->
+                emit(PdfScanEvent.Progress("Offline OCR page $pageNum (${idx + 1}/${renderedPages.size})..."))
+                val res = performHybridOcr(
+                    imageFile = pageImg,
+                    sourceLangHint = sourceLangHint,
+                    engineMode = engineMode,
+                    isOfflineMode = isOfflineMode,
+                    packManager = packManager,
+                    localRunner = localRunner
+                )
+                if (res.error != null) {
+                    val errChunk = "[Page $pageNum Error] ${res.error}\n\n"
+                    accumulated.append(errChunk)
+                    emit(PdfScanEvent.Chunk(errChunk, res.engineUsed.ifBlank { lastEngine }))
+                } else {
+                    if (res.engineUsed.isNotBlank()) lastEngine = res.engineUsed
+                    if (detectedLang.isBlank() && res.originalLanguage.isNotBlank()) {
+                        detectedLang = res.originalLanguage
+                    }
+                    val pageChunk = "[Page $pageNum]\n${res.transcription}\n\n"
+                    accumulated.append(pageChunk)
+                    emit(PdfScanEvent.Chunk(pageChunk, lastEngine))
+                }
+            }
+            if (truncated) {
+                val note = "[Note] Offline OCR processed the first ${PdfDocumentHelper.MAX_OFFLINE_RENDER_PAGES} of $totalPages pages. Turn off Offline Mode or pick a custom range for remaining pages."
+                accumulated.append(note)
+                emit(PdfScanEvent.Chunk(note, lastEngine))
+            }
+            val finalText = accumulated.toString().trim()
+            if (finalText.isBlank()) {
+                emit(PdfScanEvent.Error("Offline PDF OCR produced no text."))
+            } else {
+                emit(
+                    PdfScanEvent.Complete(
+                        fullText = finalText,
+                        detectedLanguage = detectedLang.ifBlank { detectDocumentLanguage(finalText, sourceLangHint) },
+                        engineUsed = lastEngine
+                    )
+                )
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            emit(PdfScanEvent.Error(e.message ?: "Offline PDF scanning failed."))
+        } finally {
+            try {
+                pageDir.deleteRecursively()
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun detectDocumentLanguage(text: String, hint: String): String {
+        return when {
+            text.any { it in '\u1200'..'\u137F' } -> "Amharic / Ge'ez"
+            hint.isNotBlank() && hint != "Auto-Detect" -> hint
+            else -> "English / Document"
+        }
     }
 
     private val scriptPayloadAdapter by lazy {

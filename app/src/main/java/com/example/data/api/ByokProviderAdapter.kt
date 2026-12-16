@@ -1,6 +1,8 @@
 package com.example.data.api
 
 import com.example.ai.FirebaseAiService
+import com.example.audio.GeminiSpeechConfig
+import com.example.audio.GeminiTtsRestProtocol
 import com.example.utils.ByokProvider
 import com.example.utils.DecryptedByokConfig
 import com.example.utils.KeystoreCryptoManager
@@ -9,12 +11,15 @@ import kotlinx.coroutines.delay
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import retrofit2.HttpException
+import java.io.File
 import java.io.IOException
 import java.net.SocketTimeoutException
+import java.util.concurrent.TimeUnit
 
 sealed class KeyValidationResult {
     data object Valid : KeyValidationResult()
@@ -54,6 +59,163 @@ interface ByokNetworkClient {
         prompt: String
     ): String {
         throw TransientByokException("${config.provider.displayName} client does not implement audio transcription.")
+    }
+
+    suspend fun transcribeAudioFile(
+        config: DecryptedByokConfig,
+        audioFile: File,
+        mimeType: String,
+        prompt: String,
+        speakerLabels: Boolean = false,
+        onProgress: ((String) -> Unit)? = null
+    ): Pair<String, String>? {
+        return null
+    }
+
+    suspend fun synthesizeSpeech(
+        config: DecryptedByokConfig,
+        prompt: String,
+        voiceName: String
+    ): Pair<ByteArray, String> {
+        throw TransientByokException("${config.provider.displayName} client does not implement Gemini Natural Speech TTS.")
+    }
+
+    suspend fun scanPdfDocument(
+        config: DecryptedByokConfig,
+        pdfFile: File,
+        prompt: String,
+        fastMode: Boolean = true,
+        onProgress: ((String) -> Unit)? = null
+    ): Pair<String, String> {
+        throw TransientByokException("${config.provider.displayName} client does not support native PDF scanning.")
+    }
+}
+
+/**
+ * Pure request builder and response parser for Google's dedicated Gemini Transcribe 1 model
+ * (`gemini-transcribe-1`) via the Gemini Files API + Interactions API.
+ */
+object GeminiTranscribeProtocol {
+    const val MODEL_ID = "gemini-transcribe-1"
+    const val FILES_UPLOAD_URL = "https://generativelanguage.googleapis.com/upload/v1beta/files"
+    const val INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
+
+    fun buildInteractionRequestJson(
+        fileUri: String,
+        mimeType: String,
+        speakerLabels: Boolean
+    ): String {
+        val modeObj = JSONObject().apply {
+            put("type", "verbatim")
+            if (speakerLabels) {
+                put("diarization_mode", "speaker")
+            }
+        }
+        val root = JSONObject().apply {
+            put("model", MODEL_ID)
+            put("input", JSONArray().put(JSONObject().apply {
+                put("type", "audio")
+                put("uri", fileUri)
+                put("mime_type", mimeType)
+            }))
+            put("generation_config", JSONObject().apply {
+                put("transcription_config", JSONObject().apply {
+                    put("mode", modeObj)
+                })
+            })
+        }
+        return root.toString()
+    }
+
+    fun extractUploadedFileUri(responseJson: String): String? {
+        return try {
+            val root = JSONObject(responseJson)
+            root.optJSONObject("file")?.optString("uri")?.ifBlank { null }
+                ?: root.optString("uri").ifBlank { null }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun formatSpeakerTag(rawLabel: String?): String? {
+        val clean = rawLabel?.trim().orEmpty()
+        if (clean.isEmpty()) return null
+        val match = Regex("(?:spk|speaker)[:_\\s-]*(\\d+)", RegexOption.IGNORE_CASE).find(clean)
+        if (match != null) {
+            val idx = match.groupValues[1].toIntOrNull()
+            if (idx != null) {
+                val oneBased = if (clean.startsWith("spk", ignoreCase = true)) idx + 1 else idx.coerceAtLeast(1)
+                return "Speaker $oneBased"
+            }
+        }
+        return clean
+    }
+
+    fun extractTranscriptFromInteraction(responseJson: String, includeSpeakers: Boolean): String? {
+        return try {
+            val root = JSONObject(responseJson)
+            val segments = mutableListOf<Pair<String?, String>>()
+
+            fun collectOutputs(outputs: JSONArray?) {
+                if (outputs == null) return
+                for (i in 0 until outputs.length()) {
+                    val item = outputs.optJSONObject(i) ?: continue
+                    val speaker = item.optString("speaker_label").ifBlank {
+                        item.optString("speaker").ifBlank { null }
+                    }
+                    val text = item.optString("text", "").trim()
+                    if (text.isNotEmpty()) {
+                        segments.add(speaker to text)
+                    } else {
+                        val contentParts = item.optJSONObject("content")?.optJSONArray("parts")
+                        if (contentParts != null) {
+                            for (p in 0 until contentParts.length()) {
+                                val pt = contentParts.optJSONObject(p)?.optString("text", "").orEmpty().trim()
+                                if (pt.isNotEmpty()) segments.add(speaker to pt)
+                            }
+                        }
+                    }
+                }
+            }
+
+            val steps = root.optJSONArray("steps")
+            if (steps != null) {
+                for (i in 0 until steps.length()) {
+                    collectOutputs(steps.optJSONObject(i)?.optJSONArray("outputs"))
+                }
+            }
+            if (segments.isEmpty()) {
+                collectOutputs(root.optJSONArray("outputs"))
+            }
+
+            if (segments.isNotEmpty()) {
+                val hasSpeakerMetadata = includeSpeakers && segments.any { !it.first.isNullOrBlank() }
+                if (!hasSpeakerMetadata) {
+                    return segments.joinToString(" ") { it.second }.trim().ifEmpty { null }
+                }
+                val grouped = mutableListOf<Pair<String, StringBuilder>>()
+                for ((rawSpeaker, text) in segments) {
+                    val label = formatSpeakerTag(rawSpeaker) ?: "Speaker"
+                    val last = grouped.lastOrNull()
+                    if (last != null && last.first == label) {
+                        last.second.append(' ').append(text)
+                    } else {
+                        grouped.add(label to StringBuilder(text))
+                    }
+                }
+                return grouped.joinToString("\n") { (label, sb) -> "$label: ${sb.toString().trim()}" }
+                    .trim()
+                    .ifEmpty { null }
+            }
+
+            root.optString("output_text", "").trim().ifEmpty {
+                root.optString("transcript", "").trim().ifEmpty {
+                    root.optString("text", "").trim().ifEmpty { null }
+                }
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 }
 
@@ -600,6 +762,329 @@ class ByokProviderAdapter(
             throw e
         } catch (e: Exception) {
             throw IllegalStateException(sanitizeErrorMessage(e.message, config.apiKey), e)
+        }
+    }
+
+    override suspend fun transcribeAudioFile(
+        config: DecryptedByokConfig,
+        audioFile: File,
+        mimeType: String,
+        prompt: String,
+        speakerLabels: Boolean,
+        onProgress: ((String) -> Unit)?
+    ): Pair<String, String>? {
+        if (config.provider != ByokProvider.GEMINI) return null
+
+        val longAudioClient = httpClient.newBuilder()
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(600, TimeUnit.SECONDS)
+            .readTimeout(600, TimeUnit.SECONDS)
+            .callTimeout(900, TimeUnit.SECONDS)
+            .build()
+
+        onProgress?.invoke("Uploading audio to Gemini Transcribe 1...")
+        val uploadRequest = Request.Builder()
+            .url(GeminiTranscribeProtocol.FILES_UPLOAD_URL)
+            .addHeader("x-goog-api-key", config.apiKey)
+            .addHeader("X-Goog-Upload-Protocol", "raw")
+            .post(audioFile.asRequestBody(mimeType.toMediaType()))
+            .build()
+
+        val uploadedUri = try {
+            longAudioClient.newCall(uploadRequest).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val code = resp.code
+                    val msg = mapHttpError(config.provider, code)
+                    if (code == 401 || code == 403) {
+                        throw IllegalStateException(msg)
+                    }
+                    throw TransientByokException(msg, code)
+                }
+                GeminiTranscribeProtocol.extractUploadedFileUri(bodyStr)
+                    ?: throw TransientByokException("Gemini Files API did not return a file URI.")
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: TransientByokException) {
+            throw e
+        } catch (e: IllegalStateException) {
+            throw e
+        } catch (e: Exception) {
+            throw TransientByokException(sanitizeErrorMessage(e.message, config.apiKey), null, e)
+        }
+
+        try {
+            suspend fun callInteraction(withDiarization: Boolean): Pair<Int, String> {
+                val payload = GeminiTranscribeProtocol.buildInteractionRequestJson(
+                    fileUri = uploadedUri,
+                    mimeType = mimeType,
+                    speakerLabels = withDiarization
+                )
+                val req = Request.Builder()
+                    .url(GeminiTranscribeProtocol.INTERACTIONS_URL)
+                    .addHeader("x-goog-api-key", config.apiKey)
+                    .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                    .build()
+                return longAudioClient.newCall(req).execute().use { resp ->
+                    resp.code to resp.body?.string().orEmpty()
+                }
+            }
+
+            onProgress?.invoke(
+                if (speakerLabels) {
+                    "Transcribing with Gemini Transcribe 1 (speaker labels)..."
+                } else {
+                    "Transcribing with Gemini Transcribe 1..."
+                }
+            )
+            var (code, bodyStr) = callInteraction(withDiarization = speakerLabels)
+            // Native diarization is capped at 15 min on gemini-transcribe-1; retry verbatim without diarization on HTTP 400
+            if (code == 400 && speakerLabels) {
+                val retryResult = callInteraction(withDiarization = false)
+                code = retryResult.first
+                bodyStr = retryResult.second
+            }
+            if (code !in 200..299) {
+                val msg = mapHttpError(config.provider, code)
+                if (code == 401 || code == 403) {
+                    throw IllegalStateException(msg)
+                }
+                throw TransientByokException(msg, code)
+            }
+            val transcript = GeminiTranscribeProtocol.extractTranscriptFromInteraction(
+                responseJson = bodyStr,
+                includeSpeakers = speakerLabels
+            ) ?: throw TransientByokException("Gemini Transcribe 1 returned an empty response.")
+            return transcript to "Gemini Transcribe 1"
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: TransientByokException) {
+            throw e
+        } catch (e: IllegalStateException) {
+            throw e
+        } catch (e: Exception) {
+            throw TransientByokException(sanitizeErrorMessage(e.message, config.apiKey), null, e)
+        } finally {
+            // Best-effort cleanup of uploaded remote audio file
+            try {
+                if (uploadedUri.startsWith("https://generativelanguage.googleapis.com/")) {
+                    val delReq = Request.Builder()
+                        .url(uploadedUri)
+                        .addHeader("x-goog-api-key", config.apiKey)
+                        .delete()
+                        .build()
+                    httpClient.newCall(delReq).execute().close()
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    override suspend fun synthesizeSpeech(
+        config: DecryptedByokConfig,
+        prompt: String,
+        voiceName: String
+    ): Pair<ByteArray, String> {
+        if (config.provider != ByokProvider.GEMINI) {
+            throw TransientByokException("${config.provider.displayName} does not support Gemini Natural Speech TTS.")
+        }
+        val payloadJson = GeminiTtsRestProtocol.buildTtsRequestJson(prompt = prompt, voiceName = voiceName)
+        val ttsModels = listOf(GeminiSpeechConfig.PRIMARY_TTS_MODEL, GeminiSpeechConfig.FALLBACK_TTS_MODEL)
+        var lastError: Exception? = null
+
+        for (modelId in ttsModels) {
+            try {
+                return executeOkHttpWithRetry(
+                    config = config,
+                    timeoutErrorMessage = "Gemini TTS synthesis timed out.",
+                    buildRequest = {
+                        Request.Builder()
+                            .url("https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent")
+                            .addHeader("x-goog-api-key", config.apiKey)
+                            .post(payloadJson.toRequestBody(JSON_MEDIA_TYPE))
+                            .build()
+                    }
+                ) { bodyStr ->
+                    GeminiTtsRestProtocol.extractInlineAudioFromJson(bodyStr)
+                        ?: throw TransientByokException("Gemini TTS ($modelId) returned no audio payload.")
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: TransientByokException) {
+                lastError = e
+            } catch (e: Exception) {
+                throw e
+            }
+        }
+        throw lastError ?: TransientByokException("Gemini BYOK TTS unavailable.")
+    }
+
+    override suspend fun scanPdfDocument(
+        config: DecryptedByokConfig,
+        pdfFile: File,
+        prompt: String,
+        fastMode: Boolean,
+        onProgress: ((String) -> Unit)?
+    ): Pair<String, String> {
+        if (config.provider != ByokProvider.GEMINI) {
+            throw TransientByokException("${config.provider.displayName} does not support Gemini PDF understanding.")
+        }
+        if (!pdfFile.exists() || pdfFile.length() == 0L) {
+            throw IllegalStateException("PDF file is empty or missing.")
+        }
+
+        val pdfClient = httpClient.newBuilder()
+            .connectTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(300, TimeUnit.SECONDS)
+            .readTimeout(300, TimeUnit.SECONDS)
+            .callTimeout(420, TimeUnit.SECONDS)
+            .build()
+
+        val useFilesApi = pdfFile.length() > 18L * 1024L * 1024L
+        var uploadedUri: String? = null
+        val inlineBase64 = if (!useFilesApi) {
+            KeystoreCryptoManager.SafeBase64.encodeToString(pdfFile.readBytes())
+        } else {
+            onProgress?.invoke("Uploading large PDF to Gemini Files API...")
+            val uploadRequest = Request.Builder()
+                .url(GeminiTranscribeProtocol.FILES_UPLOAD_URL)
+                .addHeader("x-goog-api-key", config.apiKey)
+                .addHeader("X-Goog-Upload-Protocol", "raw")
+                .post(pdfFile.asRequestBody("application/pdf".toMediaType()))
+                .build()
+            val uri = try {
+                pdfClient.newCall(uploadRequest).execute().use { resp ->
+                    val bodyStr = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        val code = resp.code
+                        val msg = mapHttpError(config.provider, code)
+                        if (code == 401 || code == 403) throw IllegalStateException(msg)
+                        throw TransientByokException(msg, code)
+                    }
+                    GeminiTranscribeProtocol.extractUploadedFileUri(bodyStr)
+                        ?: throw TransientByokException("Gemini Files API did not return a PDF URI.")
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: TransientByokException) {
+                throw e
+            } catch (e: IllegalStateException) {
+                throw e
+            } catch (e: Exception) {
+                throw TransientByokException(sanitizeErrorMessage(e.message, config.apiKey), null, e)
+            }
+            uploadedUri = uri
+            null
+        }
+
+        val candidateModels = if (fastMode) {
+            listOf(FirebaseAiService.FALLBACK_MODEL, FirebaseAiService.DEFAULT_MODEL, FirebaseAiService.BACKUP_MODEL)
+        } else {
+            listOf(FirebaseAiService.DEFAULT_MODEL, FirebaseAiService.FALLBACK_MODEL, FirebaseAiService.BACKUP_MODEL)
+        }.distinct()
+
+        try {
+            onProgress?.invoke(
+                if (fastMode) "Fast-scanning PDF with Gemini..." else "Extracting PDF script with Gemini..."
+            )
+            var lastTransient: TransientByokException? = null
+            for (modelId in candidateModels) {
+                val thinkingLevel = if (modelId == FirebaseAiService.FALLBACK_MODEL) "MINIMAL" else "LOW"
+                val parts = JSONArray().apply {
+                    if (uploadedUri != null) {
+                        put(JSONObject().apply {
+                            put("file_data", JSONObject().apply {
+                                put("mime_type", "application/pdf")
+                                put("file_uri", uploadedUri)
+                            })
+                        })
+                    } else if (inlineBase64 != null) {
+                        put(JSONObject().apply {
+                            put("inline_data", JSONObject().apply {
+                                put("mime_type", "application/pdf")
+                                put("data", inlineBase64)
+                            })
+                        })
+                    }
+                    put(JSONObject().apply {
+                        put("text", prompt)
+                    })
+                }
+                val payload = JSONObject().apply {
+                    put("contents", JSONArray().put(JSONObject().apply {
+                        put("role", "user")
+                        put("parts", parts)
+                    }))
+                    put("generationConfig", JSONObject().apply {
+                        put("temperature", if (fastMode) 0.1 else 0.05)
+                        put("maxOutputTokens", 8192)
+                        put("thinkingConfig", JSONObject().apply {
+                            put("thinkingLevel", thinkingLevel)
+                        })
+                    })
+                }.toString()
+
+                try {
+                    val text = executeOkHttpWithRetry(
+                        config = config,
+                        timeoutErrorMessage = "PDF scan timed out on $modelId.",
+                        buildRequest = {
+                            Request.Builder()
+                                .url("https://generativelanguage.googleapis.com/v1beta/models/$modelId:generateContent")
+                                .addHeader("x-goog-api-key", config.apiKey)
+                                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                                .build()
+                        }
+                    ) { bodyStr ->
+                        val parsed = extractAnswerTextFromJson(bodyStr)
+                        if (parsed.isNullOrBlank()) {
+                            throw TransientByokException("Gemini PDF scan returned empty output on $modelId.")
+                        }
+                        parsed
+                    }
+                    val engineLabel = if (uploadedUri != null) "Gemini Files API (BYOK)" else "Gemini BYOK ($modelId)"
+                    return text to engineLabel
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: TransientByokException) {
+                    lastTransient = e
+                }
+            }
+            throw lastTransient ?: TransientByokException("Gemini BYOK PDF scan unavailable.")
+        } finally {
+            try {
+                if (uploadedUri != null && uploadedUri.startsWith("https://generativelanguage.googleapis.com/")) {
+                    val delReq = Request.Builder()
+                        .url(uploadedUri)
+                        .addHeader("x-goog-api-key", config.apiKey)
+                        .delete()
+                        .build()
+                    httpClient.newCall(delReq).execute().close()
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun extractAnswerTextFromJson(responseJson: String): String? {
+        return try {
+            val root = JSONObject(responseJson)
+            val parts = root.optJSONArray("candidates")
+                ?.optJSONObject(0)
+                ?.optJSONObject("content")
+                ?.optJSONArray("parts") ?: return null
+            val sb = StringBuilder()
+            for (i in 0 until parts.length()) {
+                val p = parts.optJSONObject(i) ?: continue
+                if (p.optBoolean("thought", false)) continue
+                val t = p.optString("text", "")
+                if (t.isNotEmpty()) {
+                    if (sb.isNotEmpty()) sb.append("\n")
+                    sb.append(t)
+                }
+            }
+            sb.toString().trim().ifEmpty { null }
+        } catch (_: Exception) {
+            null
         }
     }
 

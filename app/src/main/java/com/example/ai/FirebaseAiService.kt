@@ -1,13 +1,18 @@
 package com.example.ai
 
 import android.util.Log
+import com.example.audio.GeminiSpeechConfig
 import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.PublicPreviewAPI
 import com.google.firebase.ai.type.QuotaExceededException
 import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.ResponseModality
 import com.google.firebase.ai.type.Schema
 import com.google.firebase.ai.type.ServerException
+import com.google.firebase.ai.type.SpeechConfig
 import com.google.firebase.ai.type.ThinkingLevel
+import com.google.firebase.ai.type.Voice
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
@@ -35,6 +40,21 @@ interface BuiltInGeminiAiClient {
         temperature: Float? = null
     ): Flow<String> = flow {
         emit(generateText(systemInstruction, messages, temperature))
+    }
+
+    suspend fun synthesizeSpeech(
+        prompt: String,
+        voiceName: String
+    ): Pair<ByteArray, String> {
+        throw UnsupportedOperationException("Built-in Gemini TTS is not supported in this test client.")
+    }
+
+    fun scanPdfDocumentStream(
+        pdfBytes: ByteArray,
+        prompt: String,
+        fastMode: Boolean = true
+    ): Flow<String> = flow {
+        throw UnsupportedOperationException("Built-in Gemini PDF scanning is not supported in this test client.")
     }
 }
 
@@ -262,6 +282,10 @@ class FirebaseAiService(
         internal const val FALLBACK_TIMEOUT_MS = 35_000L
         internal const val AUDIO_PRIMARY_TIMEOUT_MS = 90_000L
         internal const val AUDIO_FALLBACK_TIMEOUT_MS = 120_000L
+        internal const val TTS_PRIMARY_TIMEOUT_MS = 20_000L
+        internal const val TTS_FALLBACK_TIMEOUT_MS = 30_000L
+        internal const val PDF_PRIMARY_TIMEOUT_MS = 45_000L
+        internal const val PDF_FALLBACK_TIMEOUT_MS = 60_000L
     }
 
     private val scriptExtractionSchema: Schema by lazy {
@@ -306,17 +330,33 @@ class FirebaseAiService(
             }
         )
 
-    private fun createTextModel(targetModelName: String, systemInstruction: String?, temperature: Float?) =
+    private fun createTextModel(
+        targetModelName: String,
+        systemInstruction: String?,
+        temperature: Float?,
+        maxTokens: Int = 4096
+    ) =
         Firebase.ai.generativeModel(
             modelName = targetModelName,
             generationConfig = generationConfig {
-                maxOutputTokens = 4096
+                maxOutputTokens = maxTokens
                 if (temperature != null) this.temperature = temperature
                 thinkingConfig = thinkingConfig {
                     thinkingLevel = resolveThinkingLevel(targetModelName)
                 }
             },
             systemInstruction = systemInstruction?.let { content { text(it) } }
+        )
+
+    @OptIn(PublicPreviewAPI::class)
+    private fun createTtsModel(targetModelName: String, voiceName: String) =
+        Firebase.ai.generativeModel(
+            modelName = targetModelName,
+            // Gemini 3.8 TTS models reject temperature, topK, topP, and maxOutputTokens with HTTP 400.
+            generationConfig = generationConfig {
+                responseModalities = listOf(ResponseModality.AUDIO)
+                speechConfig = SpeechConfig(voice = Voice(voiceName))
+            }
         )
 
     private fun resolveStructuredModel(targetModelName: String) =
@@ -513,6 +553,91 @@ class FirebaseAiService(
         } catch (e: Exception) {
             Log.e(TAG, "Firebase AI streaming failed", e)
             throw IllegalStateException(e.localizedMessage ?: "Gemini streaming failed.")
+        }
+    }
+
+    override suspend fun synthesizeSpeech(
+        prompt: String,
+        voiceName: String
+    ): Pair<ByteArray, String> {
+        return try {
+            runWithHighDemandFallback(
+                primaryModel = GeminiSpeechConfig.PRIMARY_TTS_MODEL,
+                fallbackModel = GeminiSpeechConfig.FALLBACK_TTS_MODEL,
+                retryDelayMs = retryDelayMs,
+                primaryTimeoutMs = TTS_PRIMARY_TIMEOUT_MS,
+                fallbackTimeoutMs = TTS_FALLBACK_TIMEOUT_MS,
+                onWarn = { msg, err -> Log.w(TAG, msg, err) }
+            ) { targetModel ->
+                val ttsModel = createTtsModel(targetModel, voiceName)
+                val response = ttsModel.generateContent(prompt)
+                val audioPart = response.inlineDataParts.firstOrNull { it.inlineData.isNotEmpty() }
+                    ?: response.candidates
+                        .firstOrNull()
+                        ?.content
+                        ?.parts
+                        ?.filterIsInstance<com.google.firebase.ai.type.InlineDataPart>()
+                        ?.firstOrNull { it.inlineData.isNotEmpty() }
+                    ?: throw IllegalStateException("Gemini TTS returned no audio data.")
+                audioPart.inlineData to audioPart.mimeType
+            }
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "Gemini TTS synthesis timed out after fallback attempt", e)
+            throw IllegalStateException("Gemini speech synthesis timed out. Falling back to device voice.")
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            Log.e(TAG, "Firebase AI TTS synthesis failed", e)
+            throw IllegalStateException(e.localizedMessage ?: "Gemini speech synthesis failed.")
+        }
+    }
+
+    override fun scanPdfDocumentStream(
+        pdfBytes: ByteArray,
+        prompt: String,
+        fastMode: Boolean
+    ): Flow<String> = flow {
+        val primary = if (fastMode) fallbackModelName else modelName
+        val fallback = if (fastMode) modelName else fallbackModelName
+        try {
+            runStreamWithHighDemandFallback(
+                primaryModel = primary,
+                fallbackModel = fallback,
+                retryDelayMs = retryDelayMs,
+                primaryTimeoutMs = PDF_PRIMARY_TIMEOUT_MS,
+                fallbackTimeoutMs = PDF_FALLBACK_TIMEOUT_MS,
+                tertiaryModel = backupModelName,
+                onWarn = { msg, err -> Log.w(TAG, msg, err) }
+            ) { targetModel ->
+                flow {
+                    val pdfModel = createTextModel(
+                        targetModelName = targetModel,
+                        systemInstruction = null,
+                        temperature = if (fastMode) 0.1f else 0.05f,
+                        maxTokens = 8192
+                    )
+                    val requestContent = content {
+                        inlineData(pdfBytes, "application/pdf")
+                        text(prompt)
+                    }
+                    pdfModel.generateContentStream(requestContent).collect { chunk ->
+                        val delta = chunk.text.orEmpty()
+                        if (delta.isNotEmpty()) {
+                            emit(delta)
+                        }
+                    }
+                }
+            }.collect { chunk ->
+                emit(chunk)
+            }
+        } catch (e: TimeoutCancellationException) {
+            Log.e(TAG, "PDF document scan timed out after fallback attempt", e)
+            throw IllegalStateException("PDF document scan timed out. Try scanning a smaller page range.")
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            Log.e(TAG, "Firebase AI PDF scan failed", e)
+            throw IllegalStateException(e.localizedMessage ?: "PDF document scan failed.")
         }
     }
 }
